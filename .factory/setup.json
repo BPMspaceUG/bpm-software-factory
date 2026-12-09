@@ -1,0 +1,7 @@
+{
+  "install": "true",
+  "checks": {
+    "runner-tests": "node --test runner/main.test.ts",
+    "shell-syntax": "bash -n setup.sh"
+  }
+}

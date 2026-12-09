@@ -8,7 +8,7 @@ import { mkdtempSync, mkdirSync, readFileSync, symlinkSync, writeFileSync, lstat
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  buildPrompt, caddyConfig, humanCommentsSinceFactory, previewHash, previewPassword, lastFactoryMarker, readJobFile, redact,
+  buildPrompt, caddyConfig, humanCommentsSinceFactory, previewHash, previewNotice, previewPassword, lastFactoryMarker, readJobFile, redact,
   reworksSinceApproval, setFactoryLogin, writeJobFile, type Config,
 } from "./main.ts";
 
@@ -131,6 +131,23 @@ test("Caddy: mit Passwort basic_auth mit Nutzer factory in jedem Slot", () => {
   for (const domain of [undefined, "vorschau.example.com"]) {
     const out = caddyConfig(cfg({ preview: { host: "1.2.3.4", domain, password: "x" } }), [1, 2], "HASH");
     assert.equal(out.split("basic_auth {\n    factory HASH\n  }\n  reverse_proxy").length - 1, 2);
+  }
+});
+
+test("Vorschau-Kommentar: mit Passwort unverändert mit Login-Hinweis", () => {
+  assert.equal(previewNotice(cfg({ preview: { host: "h", password: "geheim" } }), "http://h:4001"),
+    "<!-- software-factory:preview -->\n### 🔍 Vorschau zum Durchklicken\n\nhttp://h:4001\n\n" +
+    "Login: `factory` · Passwort: steht in `/etc/software-factory/config.json` auf dem Server.\n\n" +
+    "_Die Vorschau braucht nach jedem neuen Stand 1–2 Minuten zum Starten. Nach Merge oder Schließen des PRs wird sie entfernt._");
+});
+
+test("Vorschau-Kommentar: ohne Passwort (fehlend oder leer) Link, aber kein Login-Hinweis", () => {
+  for (const preview of [{ host: "h" }, { host: "h", password: "" }]) {
+    const body = previewNotice(cfg({ preview }), "http://h:4001");
+    assert.ok(body.startsWith("<!-- software-factory:preview -->\n"));
+    assert.ok(body.includes("http://h:4001"));
+    assert.ok(body.includes("ohne Login"));
+    assert.doesNotMatch(body, /Login:|Passwort|factory`|config\.json/);
   }
 });
 

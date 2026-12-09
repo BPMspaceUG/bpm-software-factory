@@ -509,6 +509,14 @@ export const previewLink = (cfg: Config, slot: number) =>
 /** Vorschau-Passwort, falls gesetzt. Leerstring oder fehlend = kein Passwort (Vorschau ohne Login). */
 export const previewPassword = (cfg: Config): string | null => cfg.preview?.password || null;
 
+/** Text des Vorschau-Kommentars im PR. Login-Hinweis nur, wenn ein Passwort gesetzt ist (gleiche Regel wie im Caddyfile). */
+export const previewNotice = (cfg: Config, link: string) =>
+  `${MARK}preview -->\n### 🔍 Vorschau zum Durchklicken\n\n${link}\n\n` +
+  (previewPassword(cfg)
+    ? `Login: \`factory\` · Passwort: steht in \`/etc/software-factory/config.json\` auf dem Server.\n\n`
+    : `Die Vorschau ist ohne Login direkt über den Link erreichbar.\n\n`) +
+  `_Die Vorschau braucht nach jedem neuen Stand 1–2 Minuten zum Starten. Nach Merge oder Schließen des PRs wird sie entfernt._`;
+
 /** Passwort-Hash für Caddy; ohne Passwort null (kein hash-password-Aufruf). Bei Passwortwechsel neu berechnet. */
 export async function previewHash(cfg: Config, hashPassword = (pw: string) =>
   docker(["run", "--rm", "caddy:2-alpine", "caddy", "hash-password", "--plaintext", pw])): Promise<string | null> {
@@ -608,7 +616,7 @@ async function syncPreviews(cfg: Config, repo: string, issues: Issue[]) {
       const comments = JSON.parse(await gh(["pr", "view", String(pr.number), "-R", repo, "--json", "comments"])).comments as Comment[];
       if (!comments.some((c) => isFactoryComment(c) && c.body.includes(`${MARK}preview -->`))) {
         await gh(["pr", "comment", String(pr.number), "-R", repo, "--body-file", "-"],
-          `${MARK}preview -->\n### 🔍 Vorschau zum Durchklicken\n\n${link}\n\nLogin: \`factory\` · Passwort: steht in \`/etc/software-factory/config.json\` auf dem Server.\n\n_Die Vorschau braucht nach jedem neuen Stand 1–2 Minuten zum Starten. Nach Merge oder Schließen des PRs wird sie entfernt._`);
+          previewNotice(cfg, link));
       }
       previewNoticePosted.add(key);
     }

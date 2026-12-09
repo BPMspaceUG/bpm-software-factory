@@ -8,7 +8,7 @@ import { mkdtempSync, mkdirSync, readFileSync, symlinkSync, writeFileSync, lstat
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  buildPrompt, caddyConfig, humanCommentsSinceFactory, lastFactoryMarker, readJobFile, redact,
+  buildPrompt, caddyConfig, humanCommentsSinceFactory, previewHash, previewPassword, lastFactoryMarker, readJobFile, redact,
   reworksSinceApproval, setFactoryLogin, writeJobFile, type Config,
 } from "./main.ts";
 
@@ -106,6 +106,48 @@ test("Caddy: mit Domain HTTPS, ohne Domain nur HTTP", () => {
   const plain = caddyConfig(cfg({ preview: { host: "1.2.3.4", password: "x" } }), [1], "HASH");
   assert.ok(plain.includes("auto_https off"));
   assert.ok(plain.includes(":4001 {"));
+});
+
+test("Vorschau-Passwort: fehlend oder leer gilt als nicht gesetzt", () => {
+  assert.equal(previewPassword(cfg()), null);
+  assert.equal(previewPassword(cfg({ preview: { host: "h" } })), null);
+  assert.equal(previewPassword(cfg({ preview: { host: "h", password: "" } })), null);
+  assert.equal(previewPassword(cfg({ preview: { host: "h", password: "geheim" } })), "geheim");
+});
+
+test("Caddy: ohne Passwort kein basic_auth, mit und ohne Domain, alle Slots", () => {
+  for (const preview of [
+    { host: "1.2.3.4" }, { host: "1.2.3.4", password: "" },
+    { host: "1.2.3.4", domain: "vorschau.example.com" }, { host: "1.2.3.4", domain: "vorschau.example.com", password: "" },
+  ]) {
+    const out = caddyConfig(cfg({ preview }), [1, 2], null);
+    assert.ok(!out.includes("basic_auth"), JSON.stringify(preview));
+    assert.ok(out.includes("reverse_proxy 127.0.0.1:5001"));
+    assert.ok(out.includes("reverse_proxy 127.0.0.1:5002"));
+  }
+});
+
+test("Caddy: mit Passwort basic_auth mit Nutzer factory in jedem Slot", () => {
+  for (const domain of [undefined, "vorschau.example.com"]) {
+    const out = caddyConfig(cfg({ preview: { host: "1.2.3.4", domain, password: "x" } }), [1, 2], "HASH");
+    assert.equal(out.split("basic_auth {\n    factory HASH\n  }\n  reverse_proxy").length - 1, 2);
+  }
+});
+
+test("Vorschau-Hash: ohne Passwort kein Hash, Cache gilt nur für sein Passwort", async () => {
+  const calls: string[] = [];
+  const hasher = async (pw: string) => { calls.push(pw); return `H(${pw})`; };
+  const withPw = (password?: string) => cfg({ preview: { host: "h", password } });
+  assert.equal(await previewHash(withPw(""), hasher), null);
+  assert.equal(await previewHash(withPw(undefined), hasher), null);
+  assert.deepEqual(calls, []);
+  assert.equal(await previewHash(withPw("a"), hasher), "H(a)");
+  assert.equal(await previewHash(withPw("a"), hasher), "H(a)");
+  assert.deepEqual(calls, ["a"]);
+  assert.equal(await previewHash(withPw("b"), hasher), "H(b)");
+  assert.equal(await previewHash(withPw(""), hasher), null);
+  assert.equal(await previewHash(withPw("a"), hasher), "H(a)");
+  assert.deepEqual(calls, ["a", "b", "a"]);
 });
 
 // ---------- factory-verify ----------

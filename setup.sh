@@ -46,6 +46,7 @@ install -d -m 700 "$CONF_DIR"
 [ -f "$CONF_DIR/secrets.env" ] || { touch "$CONF_DIR/secrets.env"; chmod 600 "$CONF_DIR/secrets.env"; }
 install -d /var/lib/software-factory/jobs
 # Vorschau: Server-IP und zufälliges Passwort eintragen, falls noch "AUTO"
+# (preview.password "" = Vorschau ohne Login, nur wenn die Ports nicht öffentlich erreichbar sind, z. B. reines Tailnet)
 if jq -e '.preview.host == "AUTO" or .preview.password == "AUTO"' "$CONF_DIR/config.json" >/dev/null 2>&1; then
   IP=$(curl -fsS4 https://ifconfig.me || hostname -I | awk '{print $1}')
   PW=$(openssl rand -base64 18 | tr -d '/+=' | cut -c1-16)

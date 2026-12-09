@@ -488,6 +488,7 @@ const PREVIEW_PORT = (slot: number) => 4000 + slot; // von außen erreichbar (mi
 const INTERNAL_PORT = (slot: number) => 5000 + slot; // nur lokal, dahinter läuft die App
 let caddyHash: { password: string; hash: string } | null = null; // Hash gilt nur für das Passwort, aus dem er berechnet wurde
 let caddyFresh = false; // Caddy einmal pro Runner-Start neu aufsetzen (Konfiguration kann sich geändert haben)
+let caddyWrittenFor: string | null | undefined; // Passwort (null = ohne Login), mit dem das Caddyfile zuletzt geschrieben wurde
 const previewNoticePosted = new Set<string>();
 
 type Preview = { name: string; repo: string; issue: number; sha: string; slot: number; running: boolean };
@@ -530,18 +531,23 @@ export function caddyConfig(cfg: Config, slots: number[], hash: string | null): 
   const domain = cfg.preview?.domain;
   // Mit Domain holt Caddy selbst ein Zertifikat (Ports 80 und 443 müssen erreichbar sein). Ohne Domain nur HTTP.
   const global = domain ? `{\n  admin localhost:2019\n}` : `{\n  auto_https off\n  admin localhost:2019\n}`;
-  // Ohne Passwort kein basic_auth: der Port leitet direkt an die App weiter
-  const auth = previewPassword(cfg) && hash ? `  basic_auth {\n    factory ${hash}\n  }\n` : "";
+  // Ohne Passwort kein basic_auth: der Port leitet direkt an die App weiter. Passwort ohne Hash: fail-closed
+  if (previewPassword(cfg) && !hash) throw new Error("Vorschau-Passwort gesetzt, aber kein Hash: Caddyfile wird nicht ohne Schutz geschrieben");
+  const auth = previewPassword(cfg) ? `  basic_auth {\n    factory ${hash}\n  }\n` : "";
   const blocks = slots.map((slot) =>
     `${domain ? `${domain}:${PREVIEW_PORT(slot)}` : `:${PREVIEW_PORT(slot)}`} {\n${auth}  reverse_proxy 127.0.0.1:${INTERNAL_PORT(slot)}\n}`);
   if (domain) blocks.unshift(`${domain} {\n  respond "Software Factory: Vorschauen laufen auf eigenen Ports." 200\n}`);
   return `${global}\n\n${blocks.join("\n\n")}\n`;
 }
 
+/** Muss das Caddyfile wegen des Passworts neu geschrieben werden? (leer↔gesetzt oder anderes Passwort; undefined = noch nie geschrieben) */
+export const caddyAuthChanged = (cfg: Config, writtenFor: string | null | undefined) => previewPassword(cfg) !== writtenFor;
+
 async function writeCaddy(cfg: Config, previews: Preview[]) {
   if (!cfg.preview) return;
   // Passwort bei jedem Schreiben neu auswerten, damit ein Wechsel alle Slots erfasst
   writeFileSync(CADDYFILE, caddyConfig(cfg, previews.map((p) => p.slot), await previewHash(cfg)));
+  caddyWrittenFor = previewPassword(cfg);
   const running = (await docker(["ps", "--filter", "name=^sf-caddy$", "--format", "{{.Names}}"])).trim();
   if (!running || !caddyFresh) {
     await docker(["rm", "-f", "sf-caddy"]).catch(() => {});
@@ -567,7 +573,8 @@ async function syncPreviews(cfg: Config, repo: string, issues: Issue[]) {
     if (pr) wanted.set(issue.number, { url: pr.url, number: pr.number, sha: pr.headRefOid });
   }
 
-  let changed = !caddyFresh;
+  // Auch ein reiner Passwortwechsel in der Config schreibt das Caddyfile neu (Container bleiben stehen)
+  let changed = !caddyFresh || caddyAuthChanged(cfg, caddyWrittenFor);
   // Weg mit Vorschauen ohne offenen PR, mit altem Stand oder abgestürzt
   for (const p of previews) {
     const w = wanted.get(p.issue);

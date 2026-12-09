@@ -8,8 +8,8 @@ import { mkdtempSync, mkdirSync, readFileSync, symlinkSync, writeFileSync, lstat
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  buildPrompt, caddyConfig, humanCommentsSinceFactory, previewHash, previewNotice, previewPassword, lastFactoryMarker, readJobFile, redact,
-  reworksSinceApproval, setFactoryLogin, writeJobFile, type Config,
+  buildPrompt, caddyAuthChanged, caddyConfig, humanCommentsSinceFactory, lastFactoryMarker, previewHash, previewNotice, previewPassword,
+  readJobFile, redact, reworksSinceApproval, setFactoryLogin, writeJobFile, type Config,
 } from "./main.ts";
 
 const tmp = () => mkdtempSync(join(tmpdir(), "sf-test-"));
@@ -134,6 +134,21 @@ test("Caddy: mit Passwort basic_auth mit Nutzer factory in jedem Slot", () => {
   }
 });
 
+test("Caddy: Passwort gesetzt, aber kein Hash → Fehler statt ungeschützter Vorschau", () => {
+  assert.throws(() => caddyConfig(cfg({ preview: { host: "1.2.3.4", password: "x" } }), [1], null));
+});
+
+test("Caddy: nur Passwortwechsel (leer↔gesetzt, anderes Passwort) erzwingt neues Caddyfile", () => {
+  const withPw = (password?: string) => cfg({ preview: { host: "h", password } });
+  assert.equal(caddyAuthChanged(withPw(""), undefined), true); // noch nie geschrieben
+  assert.equal(caddyAuthChanged(withPw(""), null), false);
+  assert.equal(caddyAuthChanged(withPw(undefined), null), false);
+  assert.equal(caddyAuthChanged(withPw("a"), "a"), false);
+  assert.equal(caddyAuthChanged(withPw("a"), null), true);
+  assert.equal(caddyAuthChanged(withPw(""), "a"), true);
+  assert.equal(caddyAuthChanged(withPw("b"), "a"), true);
+});
+
 test("Vorschau-Kommentar: mit Passwort unverändert mit Login-Hinweis", () => {
   assert.equal(previewNotice(cfg({ preview: { host: "h", password: "geheim" } }), "http://h:4001"),
     "<!-- software-factory:preview -->\n### 🔍 Vorschau zum Durchklicken\n\nhttp://h:4001\n\n" +
@@ -155,6 +170,8 @@ test("Vorschau-Hash: ohne Passwort kein Hash, Cache gilt nur für sein Passwort"
   const calls: string[] = [];
   const hasher = async (pw: string) => { calls.push(pw); return `H(${pw})`; };
   const withPw = (password?: string) => cfg({ preview: { host: "h", password } });
+  await previewHash(withPw("vorher"), hasher); // Cache gezielt vorbelegen, unabhängig von anderen Tests
+  calls.length = 0;
   assert.equal(await previewHash(withPw(""), hasher), null);
   assert.equal(await previewHash(withPw(undefined), hasher), null);
   assert.deepEqual(calls, []);

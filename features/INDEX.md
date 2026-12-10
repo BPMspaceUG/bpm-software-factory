@@ -1,6 +1,6 @@
 # Features
 
-Nächste freie ID: SF-6
+Nächste freie ID: SF-7
 
 | ID | Feature | Status | Ordner |
 |----|---------|--------|--------|
@@ -9,3 +9,4 @@ Nächste freie ID: SF-6
 | SF-3 | Statusseite: nur Jobs, keine Infrastruktur | Planned | features/SF-3-status-jobs-only/ |
 | SF-4 | Preview-Ports ohne Login, wenn kein Passwort konfiguriert | Planned | features/SF-4-preview-no-auth/ |
 | SF-5 | Repo-Besitz zwischen mehreren Factory-Instanzen | Planned | features/SF-5-repo-ownership-marker/ |
+| SF-6 | Verwaiste Preview-Slots und Endlos-Crash-Loop | Planned | features/SF-6-preview-slot-leaks/ |

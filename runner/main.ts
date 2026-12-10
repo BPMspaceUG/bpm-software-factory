@@ -489,7 +489,11 @@ let caddyHash: string | null = null;
 let caddyFresh = false; // Caddy einmal pro Runner-Start neu aufsetzen (Konfiguration kann sich geändert haben)
 const previewNoticePosted = new Set<string>();
 
-type Preview = { name: string; repo: string; issue: number; sha: string; slot: number; running: boolean };
+export type Preview = { name: string; repo: string; issue: number; sha: string; slot: number; running: boolean };
+
+/** Vorschauen, deren Repo nicht mehr in der Konfiguration steht (laufend oder beendet). */
+export const orphanPreviews = (previews: Preview[], repos: string[]) =>
+  previews.filter((p) => !repos.includes(p.repo));
 
 async function listPreviews(): Promise<Preview[]> {
   const names = (await docker(["ps", "-a", "--filter", "label=sf.preview=1", "--format", "{{.Names}}"])).split("\n").filter(Boolean);
@@ -599,6 +603,18 @@ async function syncPreviews(cfg: Config, repo: string, issues: Issue[]) {
     }
   }
   if (changed) await writeCaddy(cfg, await listPreviews());
+}
+
+/** Räumt einmal pro Zyklus Vorschauen von Repos weg, die aus `repos` entfernt wurden, und gibt ihre Slots frei. */
+async function cleanupOrphanPreviews(cfg: Config) {
+  if (!cfg.preview) return;
+  const orphans = orphanPreviews(await listPreviews(), cfg.repos);
+  for (const p of orphans) {
+    await docker(["rm", "-f", p.name]).catch(() => {});
+    rmSync(previewDir(cfg, p.name), { recursive: true, force: true });
+    log("preview:stopped", { repo: p.repo, issue: p.issue, reason: "Repo nicht mehr konfiguriert" });
+  }
+  if (orphans.length) await writeCaddy(cfg, await listPreviews());
 }
 
 // ---------- Verbesserungs-Lauf ----------
@@ -779,6 +795,9 @@ async function tick(cfg: Config) {
   containers = (await listContainers()).filter((c) => c.running);
   const improving = await improveRunning(cfg);
   const slots = { free: cfg.maxParallel - containers.length - (improving ? 1 : 0) };
+
+  // Vorschauen entfernter Repos vor den Repo-Durchläufen wegräumen, damit ihre Slots frei sind
+  await cleanupOrphanPreviews(cfg).catch((e) => log("preview:error", { error: String(e) }));
 
   // Ein fehlerhaftes Repo darf die anderen nicht blockieren
   for (const repo of cfg.repos) {

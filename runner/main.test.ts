@@ -8,7 +8,7 @@ import { mkdtempSync, mkdirSync, readFileSync, symlinkSync, writeFileSync, lstat
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  buildPrompt, caddyConfig, humanCommentsSinceFactory, lastFactoryMarker, readJobFile, redact,
+  buildPrompt, caddyConfig, humanCommentsSinceFactory, lastFactoryMarker, orphanPreviews, readJobFile, redact,
   reworksSinceApproval, setFactoryLogin, writeJobFile, type Config,
 } from "./main.ts";
 
@@ -106,6 +106,23 @@ test("Caddy: mit Domain HTTPS, ohne Domain nur HTTP", () => {
   const plain = caddyConfig(cfg({ preview: { host: "1.2.3.4", password: "x" } }), [1], "HASH");
   assert.ok(plain.includes("auto_https off"));
   assert.ok(plain.includes(":4001 {"));
+});
+
+const pv = (repo: string, issue: number, slot: number, running = true) =>
+  ({ name: `sf-preview-${repo.replace("/", "-")}-${issue}`, repo, issue, sha: "abc", slot, running });
+
+test("Vorschauen entfernter Repos werden aufgeräumt, laufend oder beendet", () => {
+  const previews = [pv("o/weg", 1, 1), pv("o/weg", 2, 2, false), pv("o/bleibt", 3, 3)];
+  assert.deepEqual(orphanPreviews(previews, ["o/bleibt"]).map((p) => p.name), ["sf-preview-o-weg-1", "sf-preview-o-weg-2"]);
+});
+
+test("Zwei gleichzeitig entfernte Repos werden im selben Durchgang aufgeräumt", () => {
+  const previews = [pv("o/a", 1, 1), pv("o/b", 2, 2), pv("o/c", 3, 3, false)];
+  assert.deepEqual(orphanPreviews(previews, ["o/c"]).map((p) => p.repo), ["o/a", "o/b"]);
+});
+
+test("Vorschauen konfigurierter Repos bleiben unberührt", () => {
+  assert.deepEqual(orphanPreviews([pv("o/a", 1, 1, false), pv("o/b", 2, 2)], ["o/a", "o/b"]), []);
 });
 
 // ---------- factory-verify ----------

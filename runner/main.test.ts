@@ -8,7 +8,7 @@ import { mkdtempSync, mkdirSync, readFileSync, symlinkSync, writeFileSync, lstat
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  buildPrompt, caddyConfig, humanCommentsSinceFactory, lastFactoryMarker, orphanPreviews, readJobFile, redact,
+  buildPrompt, caddyConfig, humanCommentsSinceFactory, lastFactoryMarker, orphanPreviews, previewCrashStep, readJobFile, redact,
   reworksSinceApproval, setFactoryLogin, writeJobFile, type Config,
 } from "./main.ts";
 
@@ -123,6 +123,44 @@ test("Zwei gleichzeitig entfernte Repos werden im selben Durchgang aufgeräumt",
 
 test("Vorschauen konfigurierter Repos bleiben unberührt", () => {
   assert.deepEqual(orphanPreviews([pv("o/a", 1, 1, false), pv("o/b", 2, 2)], ["o/a", "o/b"]), []);
+});
+
+// Ein Durchlauf der Poll-Schleife: Container beobachten, Entscheidung, ggf. neu starten
+const crashed = { sha: "s1", running: false };
+const alive = { sha: "s1", running: true };
+
+test("Nach 3 Abstürzen in Folge mit gleichem sha wird die Vorschau aufgegeben und nicht mehr gestartet", () => {
+  let st = previewCrashStep(undefined, undefined, "s1").state; // erster Start
+  const actions: string[] = [];
+  for (let i = 0; i < 3; i++) {
+    const d = previewCrashStep(st, crashed, "s1");
+    actions.push(d.action);
+    st = d.state;
+  }
+  assert.deepEqual(actions, ["restart", "restart", "give-up"]);
+  assert.equal(previewCrashStep(st, undefined, "s1").action, "skip");
+});
+
+test("Neuer sha einer aufgegebenen Vorschau startet sie wieder mit frischem Zähler", () => {
+  const failed = { sha: "s1", failures: 3, failed: true };
+  const d = previewCrashStep(failed, undefined, "s2");
+  assert.equal(d.action, "start");
+  assert.deepEqual(d.state, { sha: "s2", failures: 0, failed: false });
+  // Alter Container mit altem Stand zählt nicht als Absturz des neuen Stands
+  assert.equal(previewCrashStep({ sha: "s1", failures: 2, failed: false }, crashed, "s2").action, "start");
+});
+
+test("Einzelner Absturz mit anschließendem Lauf setzt den Zähler zurück", () => {
+  let st = previewCrashStep({ sha: "s1", failures: 0, failed: false }, crashed, "s1").state;
+  assert.equal(st.failures, 1);
+  const ok = previewCrashStep(st, alive, "s1");
+  assert.equal(ok.action, "keep");
+  st = ok.state;
+  // Danach wieder zwei Abstürze: noch kein Aufgeben, nur aufeinanderfolgende zählen
+  st = previewCrashStep(st, crashed, "s1").state;
+  const d = previewCrashStep(st, crashed, "s1");
+  assert.equal(d.action, "restart");
+  assert.equal(d.state.failed, false);
 });
 
 // ---------- factory-verify ----------

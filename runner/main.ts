@@ -488,12 +488,35 @@ const INTERNAL_PORT = (slot: number) => 5000 + slot; // nur lokal, dahinter läu
 let caddyHash: string | null = null;
 let caddyFresh = false; // Caddy einmal pro Runner-Start neu aufsetzen (Konfiguration kann sich geändert haben)
 const previewNoticePosted = new Set<string>();
+const previewCrashes = new Map<string, CrashState>(); // Schlüssel: repo#issue
 
 export type Preview = { name: string; repo: string; issue: number; sha: string; slot: number; running: boolean };
 
 /** Vorschauen, deren Repo nicht mehr in der Konfiguration steht (laufend oder beendet). */
 export const orphanPreviews = (previews: Preview[], repos: string[]) =>
   previews.filter((p) => !repos.includes(p.repo));
+
+/** Absturz-Zähler einer Vorschau (pro Repo + Issue, nur im Speicher). */
+export type CrashState = { sha: string; failures: number; failed: boolean };
+export const MAX_PREVIEW_CRASHES = 3;
+
+/**
+ * Entscheidet pro Zyklus über eine gewünschte Vorschau mit Stand `sha`.
+ * `observed` ist der vorhandene Container mit diesem Stand (oder keiner).
+ * keep = läuft, start = neu anlegen, restart = abgestürzt, wegräumen und neu starten,
+ * give-up = zu oft abgestürzt, wegräumen und für diesen Stand nicht mehr starten, skip = bereits aufgegeben.
+ */
+export function previewCrashStep(state: CrashState | undefined, observed: { sha: string; running: boolean } | undefined, sha: string):
+  { action: "keep" | "start" | "restart" | "give-up" | "skip"; state: CrashState } {
+  // Neuer Stand: frischer Zähler
+  const s = state?.sha === sha ? state : { sha, failures: 0, failed: false };
+  if (!observed || observed.sha !== sha) return { action: s.failed ? "skip" : "start", state: s };
+  // Läuft beim nächsten Blick: Absturzserie ist unterbrochen
+  if (observed.running) return { action: "keep", state: { sha, failures: 0, failed: false } };
+  const failures = s.failures + 1;
+  if (failures >= MAX_PREVIEW_CRASHES) return { action: "give-up", state: { sha, failures, failed: true } };
+  return { action: "restart", state: { sha, failures, failed: false } };
+}
 
 async function listPreviews(): Promise<Preview[]> {
   const names = (await docker(["ps", "-a", "--filter", "label=sf.preview=1", "--format", "{{.Names}}"])).split("\n").filter(Boolean);
@@ -548,14 +571,27 @@ async function syncPreviews(cfg: Config, repo: string, issues: Issue[]) {
     if (pr) wanted.set(issue.number, { url: pr.url, number: pr.number, sha: pr.headRefOid });
   }
 
+  // Absturz-Zähler von Issues ohne offenen PR vergessen
+  for (const key of previewCrashes.keys()) {
+    const [r, nr] = key.split("#");
+    if (r === repo && !wanted.has(Number(nr))) previewCrashes.delete(key);
+  }
+
   let changed = !caddyFresh;
   // Weg mit Vorschauen ohne offenen PR, mit altem Stand oder abgestürzt
   for (const p of previews) {
     const w = wanted.get(p.issue);
-    if (!w || w.sha !== p.sha || !p.running) {
+    let action = "keep";
+    if (w && w.sha === p.sha) {
+      const d = previewCrashStep(previewCrashes.get(`${repo}#${p.issue}`), p, w.sha);
+      previewCrashes.set(`${repo}#${p.issue}`, d.state);
+      action = d.action;
+    }
+    if (!w || w.sha !== p.sha || action === "restart" || action === "give-up") {
       await docker(["rm", "-f", p.name]).catch(() => {});
       rmSync(previewDir(cfg, p.name), { recursive: true, force: true });
-      log("preview:stopped", { repo, issue: p.issue, reason: !w ? "kein offener PR" : w.sha !== p.sha ? "neuer Stand" : "abgestürzt" });
+      if (action === "give-up") log("preview:failed", { repo, issue: p.issue, sha: p.sha, reason: `${MAX_PREVIEW_CRASHES} Abstürze in Folge, kein Neustart bis zum nächsten Stand` });
+      else log("preview:stopped", { repo, issue: p.issue, reason: !w ? "kein offener PR" : w.sha !== p.sha ? "neuer Stand" : "abgestürzt" });
       changed = true;
     }
   }
@@ -565,6 +601,10 @@ async function syncPreviews(cfg: Config, repo: string, issues: Issue[]) {
 
   for (const [issueNr, pr] of wanted) {
     if (previews.some((p) => p.issue === issueNr)) continue;
+    // Für diesen Stand aufgegeben: kein Start, kein Slot
+    const d = previewCrashStep(previewCrashes.get(`${repo}#${issueNr}`), undefined, pr.sha);
+    previewCrashes.set(`${repo}#${issueNr}`, d.state);
+    if (d.action === "skip") continue;
     const slot = Array.from({ length: max }, (_, i) => i + 1).find((s) => !usedSlots.has(s));
     if (!slot) { log("preview:no-slot", { repo, issue: issueNr }); continue; }
     usedSlots.add(slot);

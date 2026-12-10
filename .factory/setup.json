@@ -1,0 +1,7 @@
+{
+  "install": "true",
+  "checks": {
+    "runner-tests": "node --test runner/main.test.ts",
+    "shell-syntax": "for f in setup.sh scripts/*.sh image/*.sh; do bash -n \"$f\" || exit 1; done"
+  }
+}

@@ -6,10 +6,9 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { join } from "node:path";
 
-const SCRIPT = join(dirname(fileURLToPath(import.meta.url)), "add-repo.sh");
+const SCRIPT = join(import.meta.dirname, "add-repo.sh");
 const REPO = "acme/app";
 
 // Stub für `gh`: protokolliert jeden Aufruf (eine Zeile pro Aufruf) und antwortet je nach Umgebung:
@@ -39,7 +38,7 @@ fi
 echo "stub: unbekannter Aufruf: $*" >&2; exit 1
 `;
 
-type Opts = { config?: object | null; marker?: string; markerErr?: boolean; putFail?: boolean };
+type Opts = { config?: object | string | null; marker?: string; markerErr?: boolean; putFail?: boolean };
 
 const baseConfig = (extra: object = {}) => ({
   repos: [], tailnetHost: "factory-a.tail1234.ts.net", factoryRepo: "",
@@ -51,7 +50,8 @@ function run(o: Opts) {
   writeFileSync(join(d, "gh"), GH_STUB);
   chmodSync(join(d, "gh"), 0o755);
   const conf = join(d, "config.json");
-  if (o.config !== null) writeFileSync(conf, JSON.stringify(o.config ?? baseConfig(), null, 2));
+  if (typeof o.config === "string") writeFileSync(conf, o.config);
+  else if (o.config !== null) writeFileSync(conf, JSON.stringify(o.config ?? baseConfig(), null, 2));
   const before = existsSync(conf) ? readFileSync(conf, "utf8") : null;
   const env: Record<string, string> = {
     ...(process.env as Record<string, string>),
@@ -152,4 +152,14 @@ test("Lesefehler am Marker (kein 404) → Abbruch ohne Marker anzulegen, Config 
   assert.deepEqual(r.puts, []);
   assert.deepEqual(r.labels, []);
   assert.equal(r.after, r.before);
+});
+
+test("Config-Datei kein gültiges JSON → Meldung \"Config unlesbar\", kein tailnetHost-Hinweis, keine Änderung", () => {
+  const r = run({ config: '{"tailnetHost": "factory-a.tail1234.ts.net",' });
+  assert.notEqual(r.code, 0);
+  assert.match(r.out, /unlesbar/);
+  assert.doesNotMatch(r.out, /tailnetHost/);
+  assert.equal(r.after, r.before);
+  assert.deepEqual(r.labels, []);
+  assert.deepEqual(r.puts, []);
 });

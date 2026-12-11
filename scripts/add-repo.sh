@@ -13,35 +13,38 @@ gh repo view "$REPO" --json name >/dev/null 2>&1 || { echo "Repo $REPO nicht gef
 # im Standard-Branch des Repos nennt deren Hostnamen. Geprüft wird vor jeder Änderung.
 MARKER=".factory/owner.json"
 MY_HOST=""
-[ -f "$CONF" ] && MY_HOST=$(jq -r '.tailnetHost // ""' "$CONF" 2>/dev/null || true)
+if [ -f "$CONF" ]; then
+  MY_HOST=$(jq -r '.tailnetHost // ""' "$CONF" 2>/dev/null) \
+    || { echo "Config $CONF ist unlesbar (kein gültiges JSON). Bitte prüfen und korrigieren."; exit 1; }
+fi
 if [ -z "$MY_HOST" ] || [ "$MY_HOST" = "AUTO" ]; then
   echo "Eigener Hostname unbekannt: Bitte \"tailnetHost\" in $CONF setzen (z. B. mein-server.tailXXXX.ts.net, siehe 'tailscale status')."
   exit 1
 fi
-ERR=$(mktemp)
-if RAW=$(gh api "repos/$REPO/contents/$MARKER" --jq .content 2>"$ERR"); then
-  OWNER_HOST=$(printf '%s' "$RAW" | base64 -d 2>/dev/null | jq -r '.host // ""' 2>/dev/null || true)
+GH_ERR=$(mktemp)
+trap 'rm -f "$GH_ERR"' EXIT
+if MARKER_B64=$(gh api "repos/$REPO/contents/$MARKER" --jq .content 2>"$GH_ERR"); then
+  OWNER_HOST=$(printf '%s' "$MARKER_B64" | base64 -d 2>/dev/null | jq -r '.host // ""' 2>/dev/null || true)
   if [ -z "$OWNER_HOST" ]; then
-    echo "$MARKER in $REPO ist unlesbar oder enthält keinen \"host\". Bitte prüfen und korrigieren."; rm -f "$ERR"; exit 1
+    echo "$MARKER in $REPO ist unlesbar oder enthält keinen \"host\". Bitte prüfen und korrigieren."; exit 1
   fi
   if [ "$OWNER_HOST" != "$MY_HOST" ]; then
     echo "Abbruch: $REPO gehört bereits der Factory-Instanz \"$OWNER_HOST\" (laut $MARKER)."
     echo "Entweder das Repo dort aus \"repos\" der Config entfernen und $MARKER löschen bzw. anpassen, oder das Repo dort anbinden."
-    rm -f "$ERR"; exit 1
+    exit 1
   fi
   echo "Besitz bestätigt: $REPO gehört dieser Instanz ($MY_HOST)."
-elif grep -q "HTTP 404" "$ERR"; then
+elif grep -q "HTTP 404" "$GH_ERR"; then
   CONTENT=$(jq -cn --arg h "$MY_HOST" '{host: $h}' | base64 -w0)
   if ! gh api -X PUT "repos/$REPO/contents/$MARKER" -f message="Factory: Repo-Besitz für $MY_HOST ($MARKER)" \
-       -f content="$CONTENT" >/dev/null 2>"$ERR"; then
+       -f content="$CONTENT" >/dev/null 2>"$GH_ERR"; then
     echo "Marker $MARKER konnte in $REPO nicht angelegt werden (Schreibrechte auf das Repo prüfen). Repo wurde nicht angebunden:"
-    cat "$ERR"; rm -f "$ERR"; exit 1
+    cat "$GH_ERR"; exit 1
   fi
   echo "Marker $MARKER angelegt: $REPO gehört jetzt dieser Instanz ($MY_HOST)."
 else
-  echo "Marker $MARKER in $REPO konnte nicht gelesen werden:"; cat "$ERR"; rm -f "$ERR"; exit 1
+  echo "Marker $MARKER in $REPO konnte nicht gelesen werden:"; cat "$GH_ERR"; exit 1
 fi
-rm -f "$ERR"
 
 label() { gh label create "$1" -R "$REPO" --color "$2" --description "$3" --force >/dev/null; echo "  ✓ $1"; }
 echo "Labels in $REPO:"

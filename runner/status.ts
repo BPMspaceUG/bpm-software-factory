@@ -231,7 +231,7 @@ function jobsSection(jobs: JobRow[]): string {
   const rows = jobs.map((j) =>
     `<tr><td>${escapeHtml(j.repo)}</td><td>${issueCell(j)}</td><td>${escapeHtml(j.phase)}</td><td>${escapeHtml(j.mode)}</td><td>${escapeHtml(j.runtime)}</td></tr>`);
   return section("Laufende Jobs",
-    `<table>\n<thead><tr><th>Repo</th><th>Issue</th><th>Phase</th><th>Modus</th><th>Laufzeit</th></tr></thead>\n<tbody>\n${rows.join("\n")}\n</tbody>\n</table>`);
+    `<div class="scroll"><table>\n<thead><tr><th>Repo</th><th>Issue</th><th>Phase</th><th>Modus</th><th>Laufzeit</th></tr></thead>\n<tbody>\n${rows.join("\n")}\n</tbody>\n</table></div>`);
 }
 
 function recentSection(runs: RunRow[]): string {
@@ -241,7 +241,7 @@ function recentSection(runs: RunRow[]): string {
     `<tr><td>${escapeHtml(r.repo)}</td><td>${issueCell(r)}</td><td>${escapeHtml(r.phase)}</td><td>${escapeHtml(r.mode)}</td>`
       + `<td>${escapeHtml(r.status)}</td><td>${escapeHtml(r.duration)}</td><td>${escapeHtml(r.endedAt)}</td></tr>`);
   return section(title,
-    `<table>\n<thead><tr><th>Repo</th><th>Issue</th><th>Phase</th><th>Modus</th><th>Ergebnis</th><th>Dauer</th><th>Ende</th></tr></thead>\n<tbody>\n${rows.join("\n")}\n</tbody>\n</table>`);
+    `<div class="scroll"><table>\n<thead><tr><th>Repo</th><th>Issue</th><th>Phase</th><th>Modus</th><th>Ergebnis</th><th>Dauer</th><th>Ende</th></tr></thead>\n<tbody>\n${rows.join("\n")}\n</tbody>\n</table></div>`);
 }
 
 export function renderStatusPage(view: StatusView): string {
@@ -253,10 +253,13 @@ export function renderStatusPage(view: StatusView): string {
 <html lang="de">
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="refresh" content="${STATUS_REFRESH_SECONDS}">
 <title>Software Factory – Status</title>
 <style>
 body { font-family: system-ui, sans-serif; margin: 2rem; color: #222; }
+@media (max-width: 600px) { body { margin: 1rem; } }
+.scroll { overflow-x: auto; }
 table { border-collapse: collapse; }
 th, td { text-align: left; padding: .3rem .8rem; border-bottom: 1px solid #ddd; }
 .stale { color: #8a6d00; font-size: .9rem; }

@@ -186,6 +186,12 @@ cd /opt/software-factory
 
 Führ danach im Projekt auf deinem Rechner ebenfalls `/init` aus, damit die Factory Stack und Prüfbefehle kennt.
 
+**Repo-Besitz:** Ein Repo darf nur von einer Factory-Instanz bearbeitet werden. `add-repo.sh` legt dafür im Standard-Branch des Repos die Datei `.factory/owner.json` an, z. B. `{"host": "mein-server.tail1234.ts.net"}` (ein eigener Commit). Der Hostname kommt aus `tailnetHost` in `/etc/software-factory/config.json`; ist das Feld leer oder noch `"AUTO"`, bricht das Skript ab, bevor es etwas ändert. Setz es dann auf den Tailnet-Namen des Servers (`tailscale status`). Steht im Marker schon dieser Server, läuft alles normal weiter.
+
+Steht im Marker ein **anderer** Hostname, bricht `add-repo.sh` mit diesem Namen ab und ändert nichts. Dann hast du zwei Möglichkeiten:
+- Das Repo soll umziehen: Auf der anderen Instanz das Repo aus `repos` in deren Config entfernen, dann `.factory/owner.json` im Repo löschen (oder den Hostnamen anpassen) und `add-repo.sh` hier erneut ausführen.
+- Das Repo bleibt, wo es ist: Bind es auf der Instanz an, die im Marker steht, und nicht hier.
+
 Für jedes weitere Projekt wiederholst du einfach einen der beiden Wege. Alle Repos landen auf demselben Board; einen Neustart der Factory brauchst du nicht.
 
 ## 9. Die erste Aufgabe übergeben

@@ -11,11 +11,17 @@ import { join } from "node:path";
 const SCRIPT = join(import.meta.dirname, "fill-tailnet-host.sh");
 
 // Eigener PATH nur mit den nötigen Werkzeugen, damit ein echtes `tailscale` nie gefunden wird.
-function run(config: object, tailscale: string | null) {
+// brokenTool: dieses Werkzeug wird durch einen Stub ersetzt, der immer scheitert.
+function run(config: object, tailscale: string | null, brokenTool?: string) {
   const d = mkdtempSync(join(tmpdir(), "sf-tailnet-"));
   const bin = join(d, "bin");
   mkdirSync(bin);
   for (const tool of ["jq", "mktemp", "mv", "chmod"]) {
+    if (tool === brokenTool) {
+      writeFileSync(join(bin, tool), "#!/bin/bash\necho kaputt >&2; exit 1\n");
+      chmodSync(join(bin, tool), 0o755);
+      continue;
+    }
     const p = execFileSync("bash", ["-c", `command -v ${tool}`]).toString().trim();
     symlinkSync(p, join(bin, tool));
   }
@@ -66,4 +72,18 @@ test("vorhandener Wert ungleich AUTO bleibt unverändert", () => {
     assert.equal(r.code, 0);
     assert.equal(r.conf.tailnetHost, wert);
   }
+});
+
+test("Feld tailnetHost fehlt (ältere Config) → wird wie AUTO gefüllt", () => {
+  const r = run({ preview: { host: "1.2.3.4" } }, statusJson("factory-1.tail1234.ts.net."));
+  assert.equal(r.code, 0);
+  assert.equal(r.conf.tailnetHost, "factory-1.tail1234.ts.net");
+  assert.equal(r.conf.preview.host, "1.2.3.4");
+  assert.equal(r.mode, 0o600);
+});
+
+test("Schreiben scheitert → Exit ≠ 0, keine Erfolgsmeldung", () => {
+  const r = run({ tailnetHost: "AUTO" }, statusJson("factory-1.tail1234.ts.net."), "chmod");
+  assert.notEqual(r.code, 0);
+  assert.doesNotMatch(r.out, /Tailnet-Hostname: factory-1/);
 });

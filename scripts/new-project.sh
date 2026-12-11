@@ -28,6 +28,8 @@ cd "$NAME"
 
 echo "▶ An die Factory auf $SERVER hängen"
 ssh "$SERVER" "cd $FDIR && ./scripts/add-repo.sh $REPO"
+# add-repo.sh hat den Besitz-Marker (.factory/owner.json) auf GitHub committet: holen, damit der erste Push nicht abgelehnt wird
+git pull --ff-only --quiet
 
 echo
 echo "Fertig: $(pwd)"

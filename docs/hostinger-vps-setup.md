@@ -228,6 +228,8 @@ Standardmäßig läuft eine Vorschau gleichzeitig (`preview.max`). Nach Merge od
 
 > Ohne Domain läuft die Vorschau über einfaches HTTP. Das Passwort hält Zufallsbesucher fern, wird aber unverschlüsselt übertragen. Richte deshalb am besten HTTPS ein (Schritt 6b) und zeig über die Vorschau keine echten Kundendaten.
 
+> **Ohne Login:** Setzt du `preview.password` auf leer (`""`), ist die Vorschau ohne Login erreichbar und der Kommentar im PR nennt kein Passwort. Das ist nur sinnvoll, wenn die Vorschau-Ports nicht öffentlich erreichbar sind, z. B. wenn der Server nur über dein Tailnet erreichbar ist.
+
 Gefällt dir etwas nicht, schreib es ins Issue. Die Factory arbeitet dann am selben Pull Request weiter. Passt alles, mergst du. **Gemergt wird immer von dir, nie von der Factory.**
 
 ## 11. Messen und verbessern
@@ -270,6 +272,7 @@ Die Konfiguration liegt in `/etc/software-factory/config.json`. Die wichtigsten 
 | `containerMemory` | `3g` | Arbeitsspeicher pro Agent-Container |
 | `preview.max` | `1` | Gleichzeitige Vorschauen |
 | `preview.domain` | leer | Subdomain für HTTPS-Vorschauen (Schritt 6b) |
+| `preview.password` | zufällig | Passwort für den Vorschau-Login (Nutzer `factory`). Leer (`""`) = kein Login, nur wenn die Ports nicht öffentlich erreichbar sind (z. B. reines Tailnet) |
 | `allowedUsers` | `[]` | Weitere GitHub-Nutzer, deren Antworten und Änderungswünsche die Factory annimmt. Dein eigener Login zählt immer |
 | `improve.everyDays` | `0` (aus) | Automatischer Verbesserungs-Lauf alle X Tage. Sonst nur mit `factory-improve` |
 

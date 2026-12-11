@@ -278,6 +278,9 @@ Die Konfiguration liegt in `/etc/software-factory/config.json`. Die wichtigsten 
 | `preview.domain` | leer | Subdomain für HTTPS-Vorschauen (Schritt 6b) |
 | `allowedUsers` | `[]` | Weitere GitHub-Nutzer, deren Antworten und Änderungswünsche die Factory annimmt. Dein eigener Login zählt immer |
 | `improve.everyDays` | `0` (aus) | Automatischer Verbesserungs-Lauf alle X Tage. Sonst nur mit `factory-improve` |
+| `tailnetHost` | `AUTO` | Tailnet-Name dieses Servers, z. B. `factory-1.tail1234.ts.net`. `add-repo.sh` trägt ihn als Besitz-Marker ins Repo ein, damit mehrere Factory-Instanzen nicht im selben Repo arbeiten |
+
+**`tailnetHost`:** `setup.sh` ersetzt `AUTO` einmalig durch den eigenen Namen aus `tailscale status --json` (ohne Punkt am Ende). Ist Tailscale nicht installiert oder liefert keinen Namen, bleibt das Feld leer und `setup.sh` gibt einen Hinweis aus. Dann trägst du den Namen von Hand ein, bevor du Repos mit `add-repo.sh` verbindest. Ein bereits gesetzter Wert wird nie überschrieben.
 
 Nach Änderungen: `systemctl restart software-factory`.
 

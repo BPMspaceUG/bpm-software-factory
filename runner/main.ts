@@ -8,6 +8,7 @@ import {
   rmSync, statSync, writeFileSync, writeSync, chownSync,
 } from "node:fs";
 import { join } from "node:path";
+import { boardUrl, createJobSource, renderStatusPage, startStatusServer, STATUS_DOCKER_TIMEOUT_MS, statusPort } from "./status.ts";
 
 export type Config = {
   repos: string[];
@@ -33,6 +34,8 @@ export type Config = {
   /** Vorschau pro PR. Mit domain über HTTPS, sonst http://<host>:<4000+slot>.
    *  password ist optional: gesetzt → Login mit Nutzer "factory"; leer ("") oder fehlend → kein Login. */
   preview?: { host: string; domain?: string; password?: string; max?: number; memory?: string };
+  /** Port der Statusseite, nur an 127.0.0.1 gebunden. Standard: 3900 (außerhalb der Vorschau-Ports 4000+Slot) */
+  statusPort?: number;
 };
 
 type Comment = { author: { login: string } | null; body: string; createdAt: string };
@@ -226,6 +229,8 @@ async function findPr(repo: string, n: number, state: "open" | "merged" | "all")
 type BoardField = { id: string; options: Record<string, string> };
 let board: { id: string; status: BoardField; step: BoardField } | null = null;
 const boardItems = new Map<string, { itemId: string; key?: string }>();
+/** Organization oder User, aus `gh project view`. Bestimmt die Form des Board-Links auf der Statusseite. */
+let boardOwnerType: string | undefined;
 
 async function fieldList(owner: string, number: number) {
   return JSON.parse(await gh(["project", "field-list", String(number), "--owner", owner, "--format", "json"])).fields as any[];
@@ -257,6 +262,7 @@ async function initBoard(cfg: Config) {
 
     fields = await fieldList(owner, number);
     board = { id: project.id, status: toField(fields.find((f) => f.name === "Status")), step: toField(fields.find((f) => f.name === "Schritt")) };
+    boardOwnerType = project.owner?.type;
     log("board:ready", { project: project.title });
   } catch (e) {
     log("board:error", { error: String(e) });
@@ -307,6 +313,14 @@ async function listContainers(): Promise<Container[]> {
     });
   }
   return result;
+}
+
+/** Rohdaten der laufenden Factory-Container für die Statusseite (ein ps, ein inspect, mit kurzem Zeitlimit). */
+async function inspectFactoryContainers(): Promise<any[]> {
+  const ids = (await docker(["ps", "-q", "--no-trunc", "--filter", "label=software-factory=1"], undefined, STATUS_DOCKER_TIMEOUT_MS))
+    .split("\n").filter(Boolean);
+  if (!ids.length) return [];
+  return JSON.parse(await docker(["inspect", ...ids], undefined, STATUS_DOCKER_TIMEOUT_MS));
 }
 
 export function buildPrompt(cfg: Config, repo: string, issue: Issue, phase: Phase, mode: Mode, prUrl?: string, extra?: string): string {
@@ -828,6 +842,14 @@ async function main() {
   }
   if (process.env.CLAUDE_CODE_OAUTH_TOKEN && process.env.ANTHROPIC_API_KEY) {
     log("config:warning", { warning: "Beide Login-Arten gesetzt. Es wird nur CLAUDE_CODE_OAUTH_TOKEN an die Jobs gegeben." });
+  }
+  // Statusseite im selben Prozess. Läuft nebenher und hält die Hauptschleife nicht auf.
+  if (!once) {
+    const jobs = createJobSource({ inspect: inspectFactoryContainers });
+    startStatusServer({
+      port: statusPort(cfg), log,
+      render: async () => renderStatusPage({ ...(await jobs()), board: boardUrl(cfg.project, boardOwnerType) }),
+    });
   }
   CONTAINER_UID = Number((await docker(["run", "--rm", "--entrypoint", "id", cfg.image, "-u"])).trim());
   FACTORY_LOGIN = (await gh(["api", "user", "--jq", ".login"])).trim();

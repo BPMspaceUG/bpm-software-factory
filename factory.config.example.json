@@ -7,6 +7,7 @@
   "model": "opus",
   "workflow": "starter-kit",
   "pollSeconds": 60,
+  "statusPort": 3900,
   "jobTimeoutMinutes": 90,
   "containerMemory": "3g",
   "allowedUsers": [],

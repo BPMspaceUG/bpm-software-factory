@@ -76,6 +76,12 @@ Danach:
 
 Die ausführliche Schritt-für-Schritt-Anleitung (inkl. Server bei Hostinger): [docs/hostinger-vps-setup.md](docs/hostinger-vps-setup.md).
 
+## Statusseite
+
+Der Runner zeigt auf dem Server unter `http://127.0.0.1:3900/` eine Statusseite ohne Login: alle gerade laufenden Factory-Jobs (Repo, Issue, Phase, Modus, Laufzeit) und einen Link zum Board (falls `project` gesetzt ist). Die Seite lädt sich alle 10 Sekunden neu. Vorschauen, Caddy und der Verbesserungs-Lauf erscheinen dort nicht. Antwortet Docker nicht, bleibt der letzte Stand mit einem Hinweis stehen.
+
+Der Port kommt aus `statusPort` in der Config (Standard `3900`, nicht im Bereich der Vorschau-Ports `4000+Slot`). Der Server ist nur an `127.0.0.1` gebunden, von außen also nicht erreichbar. Von deinem Rechner aus z. B. per SSH-Tunnel: `ssh -L 3900:127.0.0.1:3900 root@DEINE-IP`. Ist der Port belegt, schreibt der Runner `status:error` ins Log und arbeitet ohne Statusseite weiter.
+
 ## Messen und verbessern
 
 Jeder Lauf wird mit Dauer, Schritten und Ergebnis in `/var/lib/software-factory/metrics.jsonl` festgehalten. Auswertung auf dem Server:
@@ -123,7 +129,7 @@ Die Factory startet die **unveränderte, offizielle Claude Code CLI** auf deinem
 - Die Agents arbeiten mit deinem GitHub-Login. Für mehr Trennung: eigener GitHub-Account für die Factory oder ein Fine-grained Token, der nur deine Factory-Repos erreicht.
 - Getestet: Ubuntu 24.04 auf Hostinger KVM 2, Next.js-Projekte. Weitere Stacks sind vorgesehen, aber noch nicht erprobt.
 
-Tests für den Runner: `node --test runner/main.test.ts` (Node 22.6+, ohne GitHub und Docker).
+Tests für den Runner: `node --test runner/main.test.ts runner/status.test.ts` (Node 22.6+, ohne GitHub und Docker).
 
 ## Lizenz
 

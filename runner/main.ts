@@ -8,7 +8,9 @@ import {
   rmSync, statSync, writeFileSync, writeSync, chownSync,
 } from "node:fs";
 import { join } from "node:path";
-import { boardUrl, createJobSource, renderStatusPage, startStatusServer, STATUS_DOCKER_TIMEOUT_MS, statusPort } from "./status.ts";
+import {
+  boardUrl, createJobSource, METRICS_TAIL_BYTES, readTail, recentRuns, renderStatusPage, startStatusServer, STATUS_DOCKER_TIMEOUT_MS, statusPort,
+} from "./status.ts";
 
 export type Config = {
   repos: string[];
@@ -848,7 +850,10 @@ async function main() {
     const jobs = createJobSource({ inspect: inspectFactoryContainers });
     startStatusServer({
       port: statusPort(cfg), log,
-      render: async () => renderStatusPage({ ...(await jobs()), board: boardUrl(cfg.project, boardOwnerType) }),
+      render: async () => renderStatusPage({
+        ...(await jobs()), board: boardUrl(cfg.project, boardOwnerType),
+        recent: recentRuns(readTail(join(cfg.dataDir, "metrics.jsonl"), METRICS_TAIL_BYTES), Date.now()),
+      }),
     });
   }
   CONTAINER_UID = Number((await docker(["run", "--rm", "--entrypoint", "id", cfg.image, "-u"])).trim());

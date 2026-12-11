@@ -1,14 +1,17 @@
-// Tests für die Statusseite des Runners (SF-1.1). Ohne Docker und GitHub.
+// Tests für die Statusseite des Runners (SF-1.1, SF-1.2). Ohne Docker und GitHub.
 // Ausführen: node --test runner/status.test.ts
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import {
-  boardUrl, createJobSource, DEFAULT_STATUS_PORT, jobRows, renderStatusPage, STATUS_REFRESH_SECONDS, startStatusServer, statusPort,
+  boardUrl, createJobSource, DEFAULT_STATUS_PORT, jobRows, readTail, RECENT_MAX_ROWS, recentRuns, renderStatusPage, STATUS_REFRESH_SECONDS, startStatusServer, statusPort,
 } from "./status.ts";
 import type { AddressInfo } from "node:net";
 import { once } from "node:events";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 const NOW = Date.parse("2026-12-11T12:00:00Z");
 const box = (name: string, labels: Record<string, string>, running = true, startedAt = "2026-12-11T11:00:00Z") =>
@@ -157,4 +160,99 @@ test("Server: Fehler beim Erzeugen der Seite ergibt 500, der Server läuft weite
 
 test("Seite: veralteter Stand zeigt einen Hinweis", () => {
   assert.match(page({ stale: true }), /nicht aktuell/);
+});
+
+// --- SF-1.2: Kürzlich beendet (metrics.jsonl) ---
+
+const metric = (t: string, extra: Record<string, unknown> = {}) => JSON.stringify({
+  t, repo: "acme/shop", issue: 12, phase: "build", mode: "new", status: "accepting", exitCode: 0, seconds: 754, ...extra,
+});
+
+test("Kürzlich beendet: Einträge der letzten 24 h, neueste zuerst, ältere fallen weg (AK-1, AK-2)", () => {
+  const text = [
+    metric("2026-12-10T11:59:00Z", { issue: 1 }), // älter als 24 h
+    metric("2026-12-11T09:00:00Z", { issue: 2, phase: "check", mode: "retry", status: "approved", seconds: 42 }),
+    metric("2026-12-11T11:30:00Z", { issue: 3, repo: "acme/blog", phase: "accept", mode: "rework", status: "review", seconds: 5400 }),
+    metric("2026-12-10T12:30:00Z", { issue: 4 }), // gerade noch innerhalb
+  ].join("\n") + "\n";
+  assert.deepEqual(recentRuns(text, NOW), [
+    { repo: "acme/blog", issue: "3", issueUrl: "https://github.com/acme/blog/issues/3", phase: "accept", mode: "rework", status: "review", duration: "1 h 30 min", endedAt: "2026-12-11 11:30 UTC" },
+    { repo: "acme/shop", issue: "2", issueUrl: "https://github.com/acme/shop/issues/2", phase: "check", mode: "retry", status: "approved", duration: "unter 1 min", endedAt: "2026-12-11 09:00 UTC" },
+    { repo: "acme/shop", issue: "4", issueUrl: "https://github.com/acme/shop/issues/4", phase: "build", mode: "new", status: "accepting", duration: "12 min", endedAt: "2026-12-10 12:30 UTC" },
+  ]);
+});
+
+test("Kürzlich beendet: leere Datei, kaputte und unvollständige Zeilen ergeben keine Fehler (AK-3, EC-1)", () => {
+  assert.deepEqual(recentRuns("", NOW), []);
+  const text = [
+    "{kaputt",
+    "null",
+    "42",
+    JSON.stringify({ repo: "acme/shop", issue: 5 }), // ohne Zeitpunkt
+    JSON.stringify({ t: "kein Datum", repo: "acme/shop" }),
+    JSON.stringify({ t: "2026-12-11T10:00:00Z", issue: 6 }), // ohne Repo
+    metric("2026-12-11T11:00:00Z", { issue: 7, mode: undefined, seconds: null }),
+    '{"t":"2026-12-11T11:5', // abgeschnittene letzte Zeile
+  ].join("\n");
+  assert.deepEqual(recentRuns(text, NOW), [
+    { repo: "acme/shop", issue: "7", issueUrl: "https://github.com/acme/shop/issues/7", phase: "build", mode: "–", status: "accepting", duration: "–", endedAt: "2026-12-11 11:00 UTC" },
+  ]);
+});
+
+test("Kürzlich beendet: höchstens RECENT_MAX_ROWS Einträge (AK-4)", () => {
+  const lines = Array.from({ length: RECENT_MAX_ROWS + 50 }, (_, i) => metric(new Date(NOW - (i + 1) * 1000).toISOString(), { issue: i + 1 }));
+  const rows = recentRuns(lines.join("\n"), NOW);
+  assert.equal(rows.length, RECENT_MAX_ROWS);
+  assert.equal(rows[0].issue, "1");
+});
+
+test("Seite: Abschnitt „Kürzlich beendet“ mit Repo, verlinktem Issue, Phase, Modus, Ergebnis, Dauer und Ende (AK-1)", () => {
+  const recent = recentRuns(metric("2026-12-11T11:30:00Z", { phase: "accept", mode: "rework", status: "review", seconds: 5400 }), NOW);
+  const html = page({ jobs: jobRows([job("acme/shop", 12)], NOW), recent });
+  assert.match(html, /<h2>Kürzlich beendet<\/h2>/);
+  const section = html.slice(html.indexOf("Kürzlich beendet"));
+  assert.match(section, /<a href="https:\/\/github.com\/acme\/shop\/issues\/12">#12<\/a>/);
+  for (const cell of ["acme/shop", "accept", "rework", "review", "1 h 30 min", "2026-12-11 11:30 UTC"]) {
+    assert.ok(section.includes(`<td>${cell}</td>`), cell);
+  }
+  assert.ok(html.indexOf("Laufende Jobs") < html.indexOf("Kürzlich beendet"));
+  assert.match(html.slice(0, html.indexOf("Kürzlich beendet")), /issues\/12/); // läuft gerade, zusätzlich oben
+});
+
+test("Seite: ohne beendete Läufe leere Liste mit Hinweis (EC-1)", () => {
+  assert.match(page(), /<h2>Kürzlich beendet<\/h2>\n<p class="empty">Keine beendeten Läufe in den letzten 24 Stunden.<\/p>/);
+  assert.match(page({ recent: [] }), /Keine beendeten Läufe/);
+});
+
+test("Seite: Werte aus metrics.jsonl werden HTML-escaped (AK-5)", () => {
+  const recent = recentRuns(metric("2026-12-11T11:30:00Z", {
+    repo: `<script>x</script>`, issue: `1"><img src=x>`, phase: "<b>p</b>", mode: "a&b", status: `'"`,
+  }), NOW);
+  const html = page({ recent });
+  assert.doesNotMatch(html, /<script>|<img|<b>/);
+  assert.match(html, /&lt;script&gt;x&lt;\/script&gt;/);
+  assert.match(html, /#1&quot;&gt;&lt;img src=x&gt;/);
+  assert.match(html, /a&amp;b/);
+  assert.match(html, /<td>&#39;&quot;<\/td>/);
+});
+
+test("readTail: fehlende Datei ergibt leeren Text, große Datei wird nur am Ende gelesen, ohne angeschnittene Zeile (AK-3, AK-4)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "sf-status-"));
+  try {
+    assert.equal(readTail(join(dir, "fehlt.jsonl"), 1000), "");
+    const file = join(dir, "metrics.jsonl");
+    writeFileSync(file, "");
+    assert.equal(readTail(file, 1000), "");
+    const lines = Array.from({ length: 1000 }, (_, i) => metric("2026-12-11T11:00:00Z", { issue: i + 1 }));
+    writeFileSync(file, lines.join("\n") + "\n");
+    const tail = readTail(file, 2000);
+    assert.ok(tail.length <= 2000);
+    const got = tail.split("\n").filter(Boolean);
+    assert.ok(got.length > 0);
+    for (const l of got) JSON.parse(l); // keine halbe erste Zeile
+    assert.equal(JSON.parse(got.at(-1)!).issue, 1000);
+    assert.equal(readTail(file, 10_000_000), lines.join("\n") + "\n");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

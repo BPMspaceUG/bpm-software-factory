@@ -2,7 +2,7 @@
 // Ein eigener Tailscale-Node mit Hostname `statusHost` macht den nur an 127.0.0.1 gebundenen Statusserver
 // im Tailnet unter http://<statusHost>.<tailnet>.ts.net/ erreichbar. Kein Funnel, kein Docker-Socket.
 
-import { statusPort } from "./status.ts";
+import { type Log, statusPort } from "./status.ts";
 
 /** Serve-Konfiguration für containerboot (TS_SERVE_CONFIG). Port 80 im Tailnet → lokaler Statusserver.
  *  Bewusst TCPForward statt HTTP-Handler: Web-Handler sind nach "<FQDN>:80" geschlüsselt, und der Platzhalter
@@ -40,11 +40,11 @@ export function sidecarRunArgs(o: { host: string; serveFile: string }): string[]
   ];
 }
 
-type Log = (event: string, data?: Record<string, unknown>) => void;
 type SidecarConfig = { statusHost?: string; statusPort?: number };
 
 /** Hält den Sidecar am Laufen, wie sf-caddy: einmal pro Runner-Start und bei geänderter Konfiguration (Hostname, Port)
- *  neu aufsetzen, sonst nur prüfen, ob er läuft. Ohne `TS_AUTHKEY` nichts tun außer einem Log-Hinweis. */
+ *  neu aufsetzen, sonst nur prüfen, ob er läuft. Ohne `TS_AUTHKEY` nichts tun außer einem Log-Hinweis.
+ *  `ensure` wirft nie: Ein Fehler wird einmal pro Meldung geloggt (nicht bei jedem Tick), die Erholung danach ebenfalls. */
 export function createSidecar(deps: {
   docker: (args: string[]) => Promise<string>;
   writeFile: (path: string, content: string) => void;
@@ -55,6 +55,19 @@ export function createSidecar(deps: {
   const env = deps.env ?? process.env;
   let appliedFor: string | null = null; // Hostname und Port, mit denen der Container zuletzt gestartet wurde
   let hinted = false;
+  let lastError: string | null = null;
+  async function apply(cfg: SidecarConfig) {
+    const host = statusHost(cfg);
+    const port = statusPort(cfg);
+    const wanted = `${host}:${port}`;
+    const running = (await deps.docker(["ps", "--filter", `name=^${SIDECAR_NAME}$`, "--format", "{{.Names}}"])).trim();
+    if (running && appliedFor === wanted) return;
+    deps.writeFile(deps.serveFile, JSON.stringify(serveConfig(port), null, 2) + "\n");
+    await deps.docker(["rm", "-f", SIDECAR_NAME]).catch(() => {});
+    await deps.docker(sidecarRunArgs({ host, serveFile: deps.serveFile }));
+    appliedFor = wanted;
+    deps.log("status:tailscale-started", { host, port });
+  }
   return {
     async ensure(cfg: SidecarConfig) {
       if (!env.TS_AUTHKEY) {
@@ -62,16 +75,15 @@ export function createSidecar(deps: {
         hinted = true;
         return;
       }
-      const host = statusHost(cfg);
-      const port = statusPort(cfg);
-      const wanted = `${host}:${port}`;
-      const running = (await deps.docker(["ps", "--filter", `name=^${SIDECAR_NAME}$`, "--format", "{{.Names}}"])).trim();
-      if (running && appliedFor === wanted) return;
-      deps.writeFile(deps.serveFile, JSON.stringify(serveConfig(port), null, 2) + "\n");
-      await deps.docker(["rm", "-f", SIDECAR_NAME]).catch(() => {});
-      await deps.docker(sidecarRunArgs({ host, serveFile: deps.serveFile }));
-      appliedFor = wanted;
-      deps.log("status:tailscale-started", { host, port });
+      try {
+        await apply(cfg);
+        if (lastError !== null) deps.log("status:tailscale-recovered");
+        lastError = null;
+      } catch (e) {
+        const error = String(e);
+        if (error !== lastError) deps.log("status:tailscale-error", { error });
+        lastError = error;
+      }
     },
   };
 }

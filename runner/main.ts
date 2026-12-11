@@ -9,7 +9,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import {
-  boardUrl, createJobSource, METRICS_TAIL_BYTES, readTail, recentRuns, renderStatusPage, startStatusServer, STATUS_DOCKER_TIMEOUT_MS, statusPort,
+  boardUrl, createJobSource, createOwnerType, inspectFactoryContainers, METRICS_TAIL_BYTES, readTail, recentRuns, renderStatusPage, startStatusServer, STATUS_DOCKER_TIMEOUT_MS, statusPort,
 } from "./status.ts";
 import { createSidecar } from "./sidecar.ts";
 
@@ -235,8 +235,6 @@ async function findPr(repo: string, n: number, state: "open" | "merged" | "all")
 type BoardField = { id: string; options: Record<string, string> };
 let board: { id: string; status: BoardField; step: BoardField } | null = null;
 const boardItems = new Map<string, { itemId: string; key?: string }>();
-/** Organization oder User, aus `gh project view`. Bestimmt die Form des Board-Links auf der Statusseite. */
-let boardOwnerType: string | undefined;
 
 async function fieldList(owner: string, number: number) {
   return JSON.parse(await gh(["project", "field-list", String(number), "--owner", owner, "--format", "json"])).fields as any[];
@@ -268,7 +266,6 @@ async function initBoard(cfg: Config) {
 
     fields = await fieldList(owner, number);
     board = { id: project.id, status: toField(fields.find((f) => f.name === "Status")), step: toField(fields.find((f) => f.name === "Schritt")) };
-    boardOwnerType = project.owner?.type;
     log("board:ready", { project: project.title });
   } catch (e) {
     log("board:error", { error: String(e) });
@@ -319,14 +316,6 @@ async function listContainers(): Promise<Container[]> {
     });
   }
   return result;
-}
-
-/** Rohdaten der laufenden Factory-Container für die Statusseite (ein ps, ein inspect, mit kurzem Zeitlimit). */
-async function inspectFactoryContainers(): Promise<any[]> {
-  const ids = (await docker(["ps", "-q", "--no-trunc", "--filter", "label=software-factory=1"], undefined, STATUS_DOCKER_TIMEOUT_MS))
-    .split("\n").filter(Boolean);
-  if (!ids.length) return [];
-  return JSON.parse(await docker(["inspect", ...ids], undefined, STATUS_DOCKER_TIMEOUT_MS));
 }
 
 export function buildPrompt(cfg: Config, repo: string, issue: Issue, phase: Phase, mode: Mode, prUrl?: string, extra?: string): string {
@@ -851,12 +840,17 @@ async function main() {
     log("config:warning", { warning: "Beide Login-Arten gesetzt. Es wird nur CLAUDE_CODE_OAUTH_TOKEN an die Jobs gegeben." });
   }
   // Statusseite im selben Prozess. Läuft nebenher und hält die Hauptschleife nicht auf.
+  // Der Besitzer-Typ des Boards (User/Organization) bestimmt die Form des Board-Links. Er wird unabhängig von initBoard
+  // ermittelt und bei jedem Tick erneut versucht, solange er für den Besitzer aus der Config unbekannt ist.
+  const ownerType = once ? null
+    : createOwnerType((owner) => run(["gh", "api", `users/${encodeURIComponent(owner)}`, "--jq", ".type"], { timeoutMs: 30_000 }), log);
+  void ownerType?.resolve(cfg.project?.owner);
   if (!once) {
-    const jobs = createJobSource({ inspect: inspectFactoryContainers });
+    const jobs = createJobSource({ inspect: () => inspectFactoryContainers((args) => docker(args, undefined, STATUS_DOCKER_TIMEOUT_MS)) });
     startStatusServer({
       port: statusPort(cfg), log,
       render: async () => renderStatusPage({
-        ...(await jobs()), board: boardUrl(cfg.project, boardOwnerType),
+        ...(await jobs()), board: boardUrl(cfg.project, ownerType?.current(cfg.project?.owner)),
         recent: recentRuns(readTail(join(cfg.dataDir, "metrics.jsonl"), METRICS_TAIL_BYTES), Date.now()),
       }),
     });
@@ -874,7 +868,8 @@ async function main() {
   while (true) {
     try {
       cfg = loadConfig();
-      await sidecar?.ensure(cfg).catch((e) => log("status:tailscale-error", { error: String(e) }));
+      void ownerType?.resolve(cfg.project?.owner);
+      await sidecar?.ensure(cfg);
       await tick(cfg);
     } catch (e) {
       log("tick:error", { error: String(e) });

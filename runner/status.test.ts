@@ -5,7 +5,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import {
-  boardUrl, createJobSource, DEFAULT_STATUS_PORT, jobRows, readTail, RECENT_MAX_ROWS, recentRuns, renderStatusPage, STATUS_REFRESH_SECONDS, startStatusServer, statusPort,
+  boardUrl, createJobSource, createOwnerType, DEFAULT_STATUS_PORT, inspectFactoryContainers, jobRows, readTail, RECENT_MAX_ROWS, recentRuns, renderStatusPage, STATUS_REFRESH_SECONDS, startStatusServer, statusPort,
 } from "./status.ts";
 import type { AddressInfo } from "node:net";
 import { once } from "node:events";
@@ -42,6 +42,45 @@ test("Board-Link aus project.owner/project.number, ohne project kein Link (AK-3)
   assert.equal(boardUrl(undefined), null);
 });
 
+test("Board-Besitzer: Typ wird unabhängig vom Board ermittelt, Fehlschlag wird später erneut versucht", async () => {
+  const answers: (() => Promise<string>)[] = [
+    async () => { throw new Error("gh: Netzwerk"); },
+    async () => "Unsinn\n",
+    async () => "User\n",
+  ];
+  const asked: string[] = [];
+  const logs: string[] = [];
+  const owner = createOwnerType((o) => { asked.push(o); return answers[asked.length - 1](); }, (event) => logs.push(event));
+  assert.equal(owner.current("alex"), undefined);
+
+  await owner.resolve("alex");
+  assert.equal(owner.current("alex"), undefined);
+  await owner.resolve("alex");
+  assert.equal(owner.current("alex"), undefined);
+  await owner.resolve("alex");
+  assert.equal(owner.current("alex"), "User");
+  assert.equal(boardUrl({ owner: "alex", number: 12 }, owner.current("alex")), "https://github.com/users/alex/projects/12");
+
+  await owner.resolve("alex"); // bekannt: kein weiterer Aufruf
+  assert.deepEqual(asked, ["alex", "alex", "alex"]);
+  assert.deepEqual(logs, ["status:owner-type-error", "status:owner-type-error"]);
+});
+
+test("Board-Besitzer: Organisation ergibt /orgs/-Link, gleichzeitige Aufrufe fragen nur einmal, neuer Besitzer wird neu gefragt", async () => {
+  const asked: string[] = [];
+  const owner = createOwnerType(async (o) => { asked.push(o); return o === "alex" ? "User" : "Organization"; }, () => {});
+  await Promise.all([owner.resolve("BPMspaceUG"), owner.resolve("BPMspaceUG")]);
+  assert.deepEqual(asked, ["BPMspaceUG"]);
+  assert.equal(owner.current("BPMspaceUG"), "Organization");
+  assert.equal(boardUrl({ owner: "BPMspaceUG", number: 3 }, owner.current("BPMspaceUG")), "https://github.com/orgs/BPMspaceUG/projects/3");
+
+  assert.equal(owner.current("alex"), undefined); // Besitzer in der Config geändert
+  await owner.resolve("alex");
+  assert.equal(owner.current("alex"), "User");
+  await owner.resolve(undefined); // ohne Board nichts zu tun
+  assert.deepEqual(asked, ["BPMspaceUG", "alex"]);
+});
+
 test("Auto-Refresh höchstens alle 15 Sekunden (AK-2)", () => {
   assert.ok(STATUS_REFRESH_SECONDS > 0 && STATUS_REFRESH_SECONDS <= 15);
 });
@@ -54,7 +93,7 @@ test("Status-Port: Standard außerhalb der Vorschau-Ports, Config-Wert gewinnt",
 });
 
 const page = (extra: Partial<Parameters<typeof renderStatusPage>[0]> = {}) =>
-  renderStatusPage({ jobs: [], board: null, updatedAt: NOW, stale: false, ...extra });
+  renderStatusPage({ jobs: [], board: null, updatedAt: NOW, stale: false, recent: [], ...extra });
 
 test("Seite: laufender Job mit Repo, verlinktem Issue, Phase, Modus und Laufzeit, dazu Meta-Refresh", () => {
   const html = page({ jobs: jobRows([job("acme/shop", 12, "build", "retry", "2026-12-11T11:48:00Z")], NOW) });
@@ -113,6 +152,35 @@ test("Docker-Fehler oder Zeitüberschreitung: letzter erfolgreicher Stand bleibt
   assert.deepEqual(hung.jobs, fresh.jobs);
   assert.match(page(hung), /<td>acme\/shop<\/td>/);
   assert.match(page(hung), /nicht aktuell/);
+});
+
+/** Docker-Attrappe für ps/inspect: `gone` sind Container, die zwischen ps und inspect verschwunden sind. */
+const fakeDocker = (ids: string[], gone: string[] = [], daemonDown = false) => async (args: string[]) => {
+  if (daemonDown) throw new Error("docker ps: Cannot connect to the Docker daemon");
+  if (args[0] === "ps") return ids.map((id) => id + "\n").join("");
+  if (args[0] === "inspect") {
+    const id = args.at(-1)!;
+    if (gone.includes(id)) throw new Error(`docker inspect ${id}: Error: No such object: ${id}`);
+    return JSON.stringify([job("acme/shop", Number(id))]);
+  }
+  throw new Error("unerwartet");
+};
+
+test("Container-Abfrage: ein zwischen ps und inspect beendeter Job fehlt einfach, die übrigen bleiben aktuell", async () => {
+  const containers = await inspectFactoryContainers(fakeDocker(["11", "12", "13"], ["12"]));
+  assert.deepEqual(jobRows(containers, NOW).map((r) => r.issue), ["11", "13"]);
+  const source = createJobSource({ inspect: () => inspectFactoryContainers(fakeDocker(["11", "12"], ["11", "12"])), now: () => NOW });
+  assert.deepEqual(await source(), { jobs: [], updatedAt: NOW, stale: false });
+});
+
+test("Container-Abfrage: ist Docker nicht erreichbar oder scheitert inspect anders, gilt der Stand als veraltet", async () => {
+  await assert.rejects(inspectFactoryContainers(fakeDocker(["11"], [], true)));
+  const broken = async (args: string[]) => {
+    if (args[0] === "ps") return "11\n";
+    throw new Error("docker inspect 11: Cannot connect to the Docker daemon");
+  };
+  await assert.rejects(inspectFactoryContainers(broken));
+  assert.deepEqual(await inspectFactoryContainers(fakeDocker([])), []);
 });
 
 test("Docker-Fehler ohne früheren Stand: leere Liste, kein Absturz", async () => {
@@ -255,4 +323,19 @@ test("readTail: fehlende Datei ergibt leeren Text, große Datei wird nur am Ende
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("Laufende Jobs: fehlende Phase oder fehlender Modus zeigt „–“ statt eines erfundenen Werts", () => {
+  const rows = jobRows([box("sf-alt-5", { "software-factory": "1", "sf.repo": "acme/shop", "sf.issue": "5" })], NOW);
+  assert.equal(rows[0].phase, "–");
+  assert.equal(rows[0].mode, "–");
+});
+
+test("Kürzlich beendet: Einträge mehr als 5 min in der Zukunft fallen weg, kleine Uhrabweichung bleibt", () => {
+  const text = [
+    metric("2026-12-11T12:04:00Z", { issue: 1 }), // 4 min voraus: Uhrabweichung, bleibt
+    metric("2026-12-11T12:06:00Z", { issue: 2 }), // 6 min voraus: fällt weg
+    metric("2027-01-01T00:00:00Z", { issue: 3 }), // weit in der Zukunft: fällt weg
+  ].join("\n");
+  assert.deepEqual(recentRuns(text, NOW).map((r) => r.issue), ["1"]);
 });

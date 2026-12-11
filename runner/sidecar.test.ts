@@ -51,8 +51,10 @@ function fakeHost(env: Record<string, string | undefined> = { TS_AUTHKEY: "tskey
   const files = new Map<string, string>();
   const logs: { event: string; data: Record<string, unknown> }[] = [];
   let running = false;
+  let failure: string | null = null;
   const docker = async (args: string[]) => {
     calls.push(args);
+    if (failure) throw new Error(failure);
     if (args[0] === "ps") return running ? "sf-status-ts\n" : "";
     if (args[0] === "rm") running = false;
     if (args[0] === "run") running = true;
@@ -63,7 +65,7 @@ function fakeHost(env: Record<string, string | undefined> = { TS_AUTHKEY: "tskey
     writeFile: (path, content) => { files.set(path, content); },
     log: (event, data = {}) => { logs.push({ event, data }); },
   });
-  return { sidecar, calls, files, logs, stop: () => { running = false; } };
+  return { sidecar, calls, files, logs, stop: () => { running = false; }, fail: (msg: string | null) => { failure = msg; } };
 }
 const runs = (calls: string[][]) => calls.filter((c) => c[0] === "run");
 
@@ -105,4 +107,22 @@ test("Läuft der Sidecar mit gleicher Konfiguration, bleibt er stehen; abgestür
   // vor jedem Start wird ein alter Container entfernt
   const before = h.calls[h.calls.indexOf(runs(h.calls)[3]) - 1];
   assert.deepEqual(before, ["rm", "-f", "sf-status-ts"]);
+});
+
+test("Dauerhafter Fehler: einmal pro Meldung geloggt, nie geworfen; Erholung wird geloggt", async () => {
+  const h = fakeHost();
+  h.fail("docker ps: Cannot connect to the Docker daemon");
+  for (let i = 0; i < 5; i++) await h.sidecar.ensure({});
+  h.fail("docker run: image pull failed");
+  await h.sidecar.ensure({});
+  await h.sidecar.ensure({});
+  h.fail(null);
+  await h.sidecar.ensure({});
+  await h.sidecar.ensure({});
+  assert.deepEqual(h.logs.map((l) => [l.event, l.data.error]), [
+    ["status:tailscale-error", "Error: docker ps: Cannot connect to the Docker daemon"],
+    ["status:tailscale-error", "Error: docker run: image pull failed"],
+    ["status:tailscale-started", undefined],
+    ["status:tailscale-recovered", undefined],
+  ]);
 });

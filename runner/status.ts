@@ -14,11 +14,45 @@ export const STATUS_DOCKER_TIMEOUT_MS = 5_000;
 
 export const statusPort = (cfg: { statusPort?: number }) => cfg.statusPort ?? DEFAULT_STATUS_PORT;
 
-/** Link zum GitHub-Projects-Board. ownerType kommt von `gh project view` (Organization/User), ohne Angabe Organisation. */
-export function boardUrl(project: { owner: string; number: number } | undefined, ownerType?: string): string | null {
+/** Art des Board-Besitzers, wie `gh api users/<owner> --jq .type` sie liefert. */
+export type OwnerType = "User" | "Organization";
+
+/** Link zum GitHub-Projects-Board. Solange der Besitzer-Typ unbekannt ist, wird eine Organisation angenommen. */
+export function boardUrl(project: { owner: string; number: number } | undefined, ownerType?: OwnerType): string | null {
   if (!project?.owner || !project.number) return null;
   const kind = ownerType === "User" ? "users" : "orgs";
   return `https://github.com/${kind}/${encodeURIComponent(project.owner)}/projects/${encodeURIComponent(String(project.number))}`;
+}
+
+/** Ermittelt den Besitzer-Typ des Boards unabhängig von der Board-Einrichtung. `resolve(owner)` fragt nur, solange der
+ *  Typ für diesen Besitzer noch unbekannt ist (gleichzeitige Aufrufe teilen sich eine Anfrage), und wirft nie. Ändert sich
+ *  der Besitzer in der Config, wird neu gefragt. Fehler werden einmal pro Meldung geloggt, der nächste Aufruf versucht es erneut. */
+export function createOwnerType(lookup: (owner: string) => Promise<string>, log: Log) {
+  let known: { owner: string; type: OwnerType } | null = null;
+  let pending: { owner: string; done: Promise<void> } | null = null;
+  let lastError: string | null = null;
+  return {
+    current: (owner: string | undefined): OwnerType | undefined => (known && known.owner === owner ? known.type : undefined),
+    resolve(owner: string | undefined): Promise<void> {
+      if (!owner || known?.owner === owner) return Promise.resolve();
+      if (pending?.owner === owner) return pending.done;
+      const done = lookup(owner)
+        .then((out) => {
+          const type = out.trim();
+          if (type !== "User" && type !== "Organization") throw new Error(`unbekannter Besitzer-Typ: ${JSON.stringify(type)}`);
+          known = { owner, type };
+          lastError = null;
+        })
+        .catch((e) => {
+          const error = String(e);
+          if (error !== lastError) log("status:owner-type-error", { owner, error });
+          lastError = error;
+        })
+        .finally(() => { if (pending?.done === done) pending = null; });
+      pending = { owner, done };
+      return done;
+    },
+  };
 }
 
 /** Container, wie `docker inspect` ihn liefert (nur die Felder, die die Statusseite braucht). */
@@ -28,8 +62,29 @@ export type InspectedContainer = {
   State?: { Running?: boolean; StartedAt?: string };
 };
 
+/** Rohdaten der laufenden Factory-Container: ein `docker ps`, dann ein `docker inspect` pro Container (parallel).
+ *  Ist ein Container zwischen ps und inspect verschwunden (Job gerade beendet), fehlt er einfach. Jeder andere Fehler,
+ *  etwa ein nicht erreichbarer Docker-Daemon, wird weitergeworfen. Das Zeitlimit setzt der Aufrufer (docker, createJobSource). */
+export async function inspectFactoryContainers(docker: (args: string[]) => Promise<string>): Promise<InspectedContainer[]> {
+  const ids = (await docker(["ps", "-q", "--no-trunc", "--filter", "label=software-factory=1"])).split("\n").filter(Boolean);
+  const results = await Promise.allSettled(ids.map(async (id) => JSON.parse(await docker(["inspect", id]))[0] as InspectedContainer));
+  const containers: InspectedContainer[] = [];
+  for (const r of results) {
+    if (r.status === "fulfilled") { if (r.value) containers.push(r.value); }
+    else if (!/no such (object|container)/i.test(String(r.reason))) throw r.reason;
+  }
+  return containers;
+}
+
 /** Eine Zeile der Tabelle „Laufende Jobs“. Alle Werte sind noch nicht escaped. */
 export type JobRow = { repo: string; issue: string; issueUrl: string | null; phase: string; mode: string; runtime: string };
+
+const issueLink = (repo: string, issue: string) =>
+  /^[\w.-]+\/[\w.-]+$/.test(repo) && /^\d+$/.test(issue) ? `https://github.com/${repo}/issues/${issue}` : null;
+/** Nicht-leerer Text oder endliche Zahl als Text, sonst fallback (Standard „–“). */
+const orDash = (v: unknown, fallback = "–") => (typeof v === "string" && v) || (typeof v === "number" && Number.isFinite(v) ? String(v) : fallback);
+/** Zeitpunkt als „YYYY-MM-DD HH:MM[:SS] UTC“. */
+const utc = (ms: number, withSeconds = false) => `${new Date(ms).toISOString().replace("T", " ").slice(0, withSeconds ? 19 : 16)} UTC`;
 
 /** Laufzeit kurz und lesbar: „unter 1 min“, „5 min“, „1 h 30 min“. */
 export function formatRuntime(ms: number): string {
@@ -50,10 +105,8 @@ export function jobRows(containers: InspectedContainer[], now: number): JobRow[]
       const l = c.Config?.Labels ?? {};
       const repo = l["sf.repo"] ?? "";
       const issue = l["sf.issue"] ?? "";
-      const linkable = /^[\w.-]+\/[\w.-]+$/.test(repo) && /^\d+$/.test(issue);
       return {
-        repo, issue, issueUrl: linkable ? `https://github.com/${repo}/issues/${issue}` : null,
-        phase: l["sf.phase"] ?? "build", mode: l["sf.mode"] ?? "new",
+        repo, issue, issueUrl: issueLink(repo, issue), phase: orDash(l["sf.phase"]), mode: orDash(l["sf.mode"]),
         runtime: formatRuntime(now - Date.parse(c.State?.StartedAt ?? "")),
       };
     });
@@ -71,12 +124,11 @@ export type RunRow = {
   repo: string; issue: string; issueUrl: string | null; phase: string; mode: string; status: string; duration: string; endedAt: string;
 };
 
-const issueLink = (repo: string, issue: string) =>
-  /^[\w.-]+\/[\w.-]+$/.test(repo) && /^\d+$/.test(issue) ? `https://github.com/${repo}/issues/${issue}` : null;
-const text = (v: unknown, fallback = "–") => (typeof v === "string" && v) || (typeof v === "number" && Number.isFinite(v) ? String(v) : fallback);
+/** So weit darf ein Eintrag in der Zukunft liegen (Uhrabweichung), weiter vorne liegende fallen weg. */
+export const RECENT_FUTURE_TOLERANCE_MS = 5 * 60 * 1000;
 
 /** Beendete Läufe aus dem Inhalt von metrics.jsonl: nur die letzten 24 h, neueste zuerst, höchstens RECENT_MAX_ROWS.
- *  Kaputte oder unvollständige Zeilen werden übersprungen. */
+ *  Kaputte oder unvollständige Zeilen und Einträge mehr als RECENT_FUTURE_TOLERANCE_MS in der Zukunft werden übersprungen. */
 export function recentRuns(jsonl: string, now: number): RunRow[] {
   const runs: { end: number; row: RunRow }[] = [];
   for (const line of jsonl.split("\n")) {
@@ -85,15 +137,15 @@ export function recentRuns(jsonl: string, now: number): RunRow[] {
     try { m = JSON.parse(line); } catch { continue; }
     if (!m || typeof m !== "object" || typeof m.t !== "string" || typeof m.repo !== "string") continue;
     const end = Date.parse(m.t);
-    if (!Number.isFinite(end) || now - end > RECENT_WINDOW_MS) continue;
+    if (!Number.isFinite(end) || now - end > RECENT_WINDOW_MS || end - now > RECENT_FUTURE_TOLERANCE_MS) continue;
     const repo = m.repo;
-    const issue = text(m.issue, "");
+    const issue = orDash(m.issue, "");
     runs.push({
       end,
       row: {
-        repo, issue, issueUrl: issueLink(repo, issue), phase: text(m.phase), mode: text(m.mode), status: text(m.status),
+        repo, issue, issueUrl: issueLink(repo, issue), phase: orDash(m.phase), mode: orDash(m.mode), status: orDash(m.status),
         duration: typeof m.seconds === "number" && Number.isFinite(m.seconds) ? formatRuntime(m.seconds * 1000) : "–",
-        endedAt: `${new Date(end).toISOString().replace("T", " ").slice(0, 16)} UTC`,
+        endedAt: utc(end),
       },
     });
   }
@@ -115,10 +167,10 @@ export function readTail(path: string, maxBytes: number): string {
       if (n <= 0) break;
       read += n;
     }
-    const text = buf.subarray(0, read).toString("utf8");
-    if (start === 0) return text;
-    const nl = text.indexOf("\n");
-    return nl < 0 ? "" : text.slice(nl + 1);
+    const content = buf.subarray(0, read).toString("utf8");
+    if (start === 0) return content;
+    const nl = content.indexOf("\n");
+    return nl < 0 ? "" : content.slice(nl + 1);
   } catch {
     return "";
   } finally {
@@ -157,7 +209,7 @@ export function createJobSource(opts: { inspect: () => Promise<InspectedContaine
 export const escapeHtml = (s: unknown) => String(s)
   .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 
-/** Alles, was die Seite anzeigt. Weitere Abschnitte (z. B. „Kürzlich beendet“) kommen hier als Felder dazu. */
+/** Alles, was die Seite anzeigt: laufende Jobs, Board-Link, Stand der Live-Daten und „Kürzlich beendet“. */
 export type StatusView = {
   jobs: JobRow[];
   board: string | null;
@@ -166,17 +218,18 @@ export type StatusView = {
   /** true: Docker hat zuletzt nicht (rechtzeitig) geantwortet, angezeigt wird der letzte erfolgreiche Stand */
   stale: boolean;
   /** Beendete Läufe der letzten 24 h aus metrics.jsonl, neueste zuerst (SF-1.2) */
-  recent?: RunRow[];
+  recent: RunRow[];
 };
 
 const section = (title: string, body: string) => `<section>\n<h2>${escapeHtml(title)}</h2>\n${body}\n</section>`;
 
+const issueCell = (r: { issue: string; issueUrl: string | null }) =>
+  r.issueUrl ? `<a href="${escapeHtml(r.issueUrl)}">#${escapeHtml(r.issue)}</a>` : `#${escapeHtml(r.issue)}`;
+
 function jobsSection(jobs: JobRow[]): string {
   if (!jobs.length) return section("Laufende Jobs", `<p class="empty">Keine laufenden Jobs.</p>`);
-  const rows = jobs.map((j) => {
-    const issue = j.issueUrl ? `<a href="${escapeHtml(j.issueUrl)}">#${escapeHtml(j.issue)}</a>` : `#${escapeHtml(j.issue)}`;
-    return `<tr><td>${escapeHtml(j.repo)}</td><td>${issue}</td><td>${escapeHtml(j.phase)}</td><td>${escapeHtml(j.mode)}</td><td>${escapeHtml(j.runtime)}</td></tr>`;
-  });
+  const rows = jobs.map((j) =>
+    `<tr><td>${escapeHtml(j.repo)}</td><td>${issueCell(j)}</td><td>${escapeHtml(j.phase)}</td><td>${escapeHtml(j.mode)}</td><td>${escapeHtml(j.runtime)}</td></tr>`);
   return section("Laufende Jobs",
     `<table>\n<thead><tr><th>Repo</th><th>Issue</th><th>Phase</th><th>Modus</th><th>Laufzeit</th></tr></thead>\n<tbody>\n${rows.join("\n")}\n</tbody>\n</table>`);
 }
@@ -184,17 +237,15 @@ function jobsSection(jobs: JobRow[]): string {
 function recentSection(runs: RunRow[]): string {
   const title = "Kürzlich beendet";
   if (!runs.length) return section(title, `<p class="empty">Keine beendeten Läufe in den letzten 24 Stunden.</p>`);
-  const rows = runs.map((r) => {
-    const issue = r.issueUrl ? `<a href="${escapeHtml(r.issueUrl)}">#${escapeHtml(r.issue)}</a>` : `#${escapeHtml(r.issue)}`;
-    return `<tr><td>${escapeHtml(r.repo)}</td><td>${issue}</td><td>${escapeHtml(r.phase)}</td><td>${escapeHtml(r.mode)}</td>`
-      + `<td>${escapeHtml(r.status)}</td><td>${escapeHtml(r.duration)}</td><td>${escapeHtml(r.endedAt)}</td></tr>`;
-  });
+  const rows = runs.map((r) =>
+    `<tr><td>${escapeHtml(r.repo)}</td><td>${issueCell(r)}</td><td>${escapeHtml(r.phase)}</td><td>${escapeHtml(r.mode)}</td>`
+      + `<td>${escapeHtml(r.status)}</td><td>${escapeHtml(r.duration)}</td><td>${escapeHtml(r.endedAt)}</td></tr>`);
   return section(title,
     `<table>\n<thead><tr><th>Repo</th><th>Issue</th><th>Phase</th><th>Modus</th><th>Ergebnis</th><th>Dauer</th><th>Ende</th></tr></thead>\n<tbody>\n${rows.join("\n")}\n</tbody>\n</table>`);
 }
 
 export function renderStatusPage(view: StatusView): string {
-  const updated = view.updatedAt === null ? "noch nicht ermittelt" : `${new Date(view.updatedAt).toISOString().replace("T", " ").slice(0, 19)} UTC`;
+  const updated = view.updatedAt === null ? "noch nicht ermittelt" : utc(view.updatedAt, true);
   const notice = view.stale
     ? `<p class="stale">Live-Daten sind gerade nicht aktuell (Docker antwortet nicht). Angezeigt wird der letzte erfolgreiche Stand.</p>` : "";
   const board = view.board ? `<p><a href="${escapeHtml(view.board)}">Zum Board</a></p>` : "";
@@ -217,14 +268,14 @@ th, td { text-align: left; padding: .3rem .8rem; border-bottom: 1px solid #ddd; 
 ${board}
 ${notice}
 ${jobsSection(view.jobs)}
-${recentSection(view.recent ?? [])}
+${recentSection(view.recent)}
 <p class="meta">Stand: ${escapeHtml(updated)} · lädt alle ${STATUS_REFRESH_SECONDS} s neu</p>
 </body>
 </html>
 `;
 }
 
-type Log = (event: string, data?: Record<string, unknown>) => void;
+export type Log = (event: string, data?: Record<string, unknown>) => void;
 
 /** Startet den Statusserver, nur an 127.0.0.1. Blockiert nicht und wirft nicht: Fehler (z. B. Port belegt) werden
  *  geloggt, der Runner arbeitet weiter. */

@@ -56,6 +56,7 @@ if jq -e '.preview.host == "AUTO" or .preview.password == "AUTO"' "$CONF_DIR/con
   echo "  Für HTTPS (empfohlen): eine Subdomain auf $IP zeigen lassen und unter preview.domain eintragen (siehe Anleitung)"
 fi
 docker pull -q caddy:2-alpine >/dev/null
+docker pull -q tailscale/tailscale:stable >/dev/null # Sidecar für die Statusseite im Tailnet (nur mit TS_AUTHKEY)
 
 say "Job-Image bauen (dauert beim ersten Mal ein paar Minuten)"
 docker build -q -t software-factory-job:latest -f image/Dockerfile . >/dev/null
@@ -93,3 +94,5 @@ else
   for m in "${MISSING[@]}"; do echo "  • $m"; done
   echo "  Danach: systemctl restart software-factory"
 fi
+# Optional: Statusseite im Tailnet (eigener Tailscale-Node unter statusHost)
+grep -qE '^TS_AUTHKEY=.' "$CONF_DIR/secrets.env" || echo "  Optional: TS_AUTHKEY=... in $CONF_DIR/secrets.env eintragen, dann ist die Statusseite im Tailnet unter http://<statusHost>.<tailnet>.ts.net/ erreichbar (statusHost muss im Tailnet eindeutig sein)"

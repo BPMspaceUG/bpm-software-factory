@@ -9,6 +9,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { boardUrl, createJobSource, renderStatusPage, startStatusServer, STATUS_DOCKER_TIMEOUT_MS, statusPort } from "./status.ts";
+import { createSidecar } from "./sidecar.ts";
 
 export type Config = {
   repos: string[];
@@ -36,6 +37,9 @@ export type Config = {
   preview?: { host: string; domain?: string; password?: string; max?: number; memory?: string };
   /** Port der Statusseite, nur an 127.0.0.1 gebunden. Standard: 3900 (außerhalb der Vorschau-Ports 4000+Slot) */
   statusPort?: number;
+  /** Hostname der Statusseite im Tailnet (eigener Tailscale-Node, nur mit TS_AUTHKEY in secrets.env). Standard: software-factory.
+   *  Muss im Tailnet eindeutig sein: Der Standard gilt nur für den Einzelbetrieb, jede weitere Factory braucht einen eigenen Wert. */
+  statusHost?: string;
 };
 
 type Comment = { author: { login: string } | null; body: string; createdAt: string };
@@ -498,6 +502,7 @@ async function finish(cfg: Config, c: Container, reason?: string) {
 // ---------- Vorschau pro Pull Request (optional) ----------
 
 const CADDYFILE = "/etc/software-factory/Caddyfile";
+const STATUS_SERVE_FILE = "/etc/software-factory/status-serve.json"; // Serve-Konfiguration des Tailscale-Sidecars
 const PREVIEW_PORT = (slot: number) => 4000 + slot; // von außen erreichbar (mit Passwort, falls gesetzt)
 const INTERNAL_PORT = (slot: number) => 5000 + slot; // nur lokal, dahinter läuft die App
 let caddyHash: { password: string; hash: string } | null = null; // Hash gilt nur für das Passwort, aus dem er berechnet wurde
@@ -859,9 +864,12 @@ async function main() {
     preview: cfg.preview ? previewLink(cfg, 1).replace(/:4001$/, ":4001…") : "aus",
     containerUid: CONTAINER_UID, repos: cfg.repos, maxParallel: cfg.maxParallel, model: cfg.model, workflow: cfg.workflow,
   });
+  // Tailscale-Sidecar für die Statusseite (nur mit TS_AUTHKEY). Fehler hier halten die Factory nicht auf.
+  const sidecar = once ? null : createSidecar({ docker: (args) => docker(args), writeFile: writeFileSync, log, serveFile: STATUS_SERVE_FILE });
   while (true) {
     try {
       cfg = loadConfig();
+      await sidecar?.ensure(cfg).catch((e) => log("status:tailscale-error", { error: String(e) }));
       await tick(cfg);
     } catch (e) {
       log("tick:error", { error: String(e) });

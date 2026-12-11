@@ -8,6 +8,8 @@
   "workflow": "starter-kit",
   "pollSeconds": 60,
   "statusPort": 3900,
+  "statusHost": "software-factory",
+  "_statusHost": "statusHost muss im Tailnet eindeutig sein. Der Standard software-factory gilt nur für den Einzelbetrieb, jede weitere Factory-Instanz braucht einen eigenen Wert.",
   "jobTimeoutMinutes": 90,
   "containerMemory": "3g",
   "allowedUsers": [],

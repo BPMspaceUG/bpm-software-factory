@@ -82,6 +82,17 @@ Der Runner zeigt auf dem Server unter `http://127.0.0.1:3900/` eine Statusseite 
 
 Der Port kommt aus `statusPort` in der Config (Standard `3900`, nicht im Bereich der Vorschau-Ports `4000+Slot`). Der Server ist nur an `127.0.0.1` gebunden, von außen also nicht erreichbar. Von deinem Rechner aus z. B. per SSH-Tunnel: `ssh -L 3900:127.0.0.1:3900 root@DEINE-IP`. Ist der Port belegt, schreibt der Runner `status:error` ins Log und arbeitet ohne Statusseite weiter.
 
+### Statusseite im Tailnet
+
+Steht ein Tailscale-Auth-Key als `TS_AUTHKEY=tskey-auth-...` in `/etc/software-factory/secrets.env`, startet der Runner den Container `sf-status-ts` (Image `tailscale/tailscale`). Er meldet sich als eigener Node mit dem Hostnamen aus `statusHost` im Tailnet an. Die Statusseite ist dann ohne Login unter `http://<statusHost>.<tailnet>.ts.net/` erreichbar (MagicDNS muss im Tailnet an sein), aber nur im Tailnet, ohne Funnel. Ohne `TS_AUTHKEY` schreibt der Runner `status:tailscale-skipped` ins Log und arbeitet normal weiter.
+
+> **Pflicht:** `statusHost` muss im Tailnet **eindeutig** sein. Der Standard `software-factory` gilt nur für den Einzelbetrieb. Jede weitere Factory-Instanz braucht einen eigenen Wert, z. B. `software-factory-2`.
+
+- Der Key wird nur für den ersten Join gebraucht. Der Zustand des Nodes liegt im Volume `sf-status-ts-state` und überlebt Neustarts. Ein Einmal-Key reicht, am besten mit Tag und ohne Ablauf des Nodes.
+- Der Sidecar nutzt Userspace-Tailscale im Host-Netz: Er erreicht so `127.0.0.1:<statusPort>`, legt aber kein Netz-Interface an, ändert weder Routen noch DNS und nimmt einen zufälligen UDP-Port. Ein schon laufendes `tailscaled` auf dem Server bleibt unberührt. Port 80 gibt es nur im Tailnet, nicht am Server.
+- Port 80 im Tailnet wird per `TS_SERVE_CONFIG` (`/etc/software-factory/status-serve.json`, vom Runner erzeugt) an den Statusserver weitergeleitet. Kein Docker-Socket, kein Label `software-factory=1`, der Sidecar erscheint also nicht in der Jobliste.
+- Ändern sich `statusHost` oder `statusPort`, setzt der Runner den Container neu auf. Ein neuer `statusHost` wird beim Start per `tailscale set --hostname` übernommen, der Node bleibt derselbe.
+
 ## Messen und verbessern
 
 Jeder Lauf wird mit Dauer, Schritten und Ergebnis in `/var/lib/software-factory/metrics.jsonl` festgehalten. Auswertung auf dem Server:
@@ -129,7 +140,7 @@ Die Factory startet die **unveränderte, offizielle Claude Code CLI** auf deinem
 - Die Agents arbeiten mit deinem GitHub-Login. Für mehr Trennung: eigener GitHub-Account für die Factory oder ein Fine-grained Token, der nur deine Factory-Repos erreicht.
 - Getestet: Ubuntu 24.04 auf Hostinger KVM 2, Next.js-Projekte. Weitere Stacks sind vorgesehen, aber noch nicht erprobt.
 
-Tests für den Runner: `node --test runner/main.test.ts runner/status.test.ts` (Node 22.6+, ohne GitHub und Docker).
+Tests für den Runner: `node --test runner/main.test.ts runner/status.test.ts runner/sidecar.test.ts` (Node 22.6+, ohne GitHub und Docker).
 
 ## Lizenz
 

@@ -1,7 +1,7 @@
 {
   "install": "true",
   "checks": {
-    "runner-tests": "node --test runner/main.test.ts runner/status.test.ts",
+    "runner-tests": "node --test runner/main.test.ts runner/status.test.ts runner/sidecar.test.ts",
     "shell-syntax": "bash -n setup.sh"
   }
 }

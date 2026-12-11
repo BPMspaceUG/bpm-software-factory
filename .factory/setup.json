@@ -1,0 +1,7 @@
+{
+  "install": "true",
+  "checks": {
+    "test": "node --test runner/main.test.ts scripts/add-repo.test.ts scripts/fill-tailnet-host.test.ts",
+    "bash-syntax": "for f in setup.sh scripts/*.sh image/*.sh image/bin/factory-report image/bin/factory-screenshot image/bin/factory-verify; do bash -n \"$f\" || exit 1; done"
+  }
+}

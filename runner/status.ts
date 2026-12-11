@@ -1,7 +1,8 @@
-// Software Factory – Statusseite (SF-1.1)
+// Software Factory – Statusseite (SF-1.1, SF-1.2)
 // Kleiner HTTP-Server im Runner-Prozess, nur an 127.0.0.1 gebunden. Zeigt die laufenden Factory-Jobs,
 // den Link zum Board und lädt sich selbst neu. Die Logik (Container-Daten → Zeilen → HTML) ist ohne Docker testbar.
 
+import { closeSync, fstatSync, openSync, readSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 
 /** Neuladen der Seite (Meta-Refresh), höchstens 15 s (AK-2). */
@@ -58,6 +59,73 @@ export function jobRows(containers: InspectedContainer[], now: number): JobRow[]
     });
 }
 
+/** Zeitfenster für „Kürzlich beendet“. */
+export const RECENT_WINDOW_MS = 24 * 60 * 60 * 1000;
+/** Höchstens so viele Einträge zeigt „Kürzlich beendet“. */
+export const RECENT_MAX_ROWS = 200;
+/** Von metrics.jsonl wird höchstens so viel vom Ende gelesen. */
+export const METRICS_TAIL_BYTES = 256 * 1024;
+
+/** Eine Zeile der Tabelle „Kürzlich beendet“. Alle Werte sind noch nicht escaped. */
+export type RunRow = {
+  repo: string; issue: string; issueUrl: string | null; phase: string; mode: string; status: string; duration: string; endedAt: string;
+};
+
+const issueLink = (repo: string, issue: string) =>
+  /^[\w.-]+\/[\w.-]+$/.test(repo) && /^\d+$/.test(issue) ? `https://github.com/${repo}/issues/${issue}` : null;
+const text = (v: unknown, fallback = "–") => (typeof v === "string" && v) || (typeof v === "number" && Number.isFinite(v) ? String(v) : fallback);
+
+/** Beendete Läufe aus dem Inhalt von metrics.jsonl: nur die letzten 24 h, neueste zuerst, höchstens RECENT_MAX_ROWS.
+ *  Kaputte oder unvollständige Zeilen werden übersprungen. */
+export function recentRuns(jsonl: string, now: number): RunRow[] {
+  const runs: { end: number; row: RunRow }[] = [];
+  for (const line of jsonl.split("\n")) {
+    if (!line.trim()) continue;
+    let m: any;
+    try { m = JSON.parse(line); } catch { continue; }
+    if (!m || typeof m !== "object" || typeof m.t !== "string" || typeof m.repo !== "string") continue;
+    const end = Date.parse(m.t);
+    if (!Number.isFinite(end) || now - end > RECENT_WINDOW_MS) continue;
+    const repo = m.repo;
+    const issue = text(m.issue, "");
+    runs.push({
+      end,
+      row: {
+        repo, issue, issueUrl: issueLink(repo, issue), phase: text(m.phase), mode: text(m.mode), status: text(m.status),
+        duration: typeof m.seconds === "number" && Number.isFinite(m.seconds) ? formatRuntime(m.seconds * 1000) : "–",
+        endedAt: `${new Date(end).toISOString().replace("T", " ").slice(0, 16)} UTC`,
+      },
+    });
+  }
+  return runs.sort((a, b) => b.end - a.end).slice(0, RECENT_MAX_ROWS).map((r) => r.row);
+}
+
+/** Liest höchstens maxBytes vom Ende einer Datei. Wurde abgeschnitten, fällt die angeschnittene erste Zeile weg.
+ *  Fehlt die Datei oder ist sie nicht lesbar, kommt leerer Text zurück. Wirft nie. */
+export function readTail(path: string, maxBytes: number): string {
+  let fd: number | undefined;
+  try {
+    fd = openSync(path, "r");
+    const size = fstatSync(fd).size;
+    const start = Math.max(0, size - maxBytes);
+    const buf = Buffer.alloc(size - start);
+    let read = 0;
+    while (read < buf.length) {
+      const n = readSync(fd, buf, read, buf.length - read, start + read);
+      if (n <= 0) break;
+      read += n;
+    }
+    const text = buf.subarray(0, read).toString("utf8");
+    if (start === 0) return text;
+    const nl = text.indexOf("\n");
+    return nl < 0 ? "" : text.slice(nl + 1);
+  } catch {
+    return "";
+  } finally {
+    if (fd !== undefined) try { closeSync(fd); } catch {}
+  }
+}
+
 export type JobSnapshot = Pick<StatusView, "jobs" | "updatedAt" | "stale">;
 
 /** Liefert bei jedem Aufruf den aktuellen Stand der laufenden Jobs. Schlägt Docker fehl oder dauert länger als
@@ -97,6 +165,8 @@ export type StatusView = {
   updatedAt: number | null;
   /** true: Docker hat zuletzt nicht (rechtzeitig) geantwortet, angezeigt wird der letzte erfolgreiche Stand */
   stale: boolean;
+  /** Beendete Läufe der letzten 24 h aus metrics.jsonl, neueste zuerst (SF-1.2) */
+  recent?: RunRow[];
 };
 
 const section = (title: string, body: string) => `<section>\n<h2>${escapeHtml(title)}</h2>\n${body}\n</section>`;
@@ -109,6 +179,18 @@ function jobsSection(jobs: JobRow[]): string {
   });
   return section("Laufende Jobs",
     `<table>\n<thead><tr><th>Repo</th><th>Issue</th><th>Phase</th><th>Modus</th><th>Laufzeit</th></tr></thead>\n<tbody>\n${rows.join("\n")}\n</tbody>\n</table>`);
+}
+
+function recentSection(runs: RunRow[]): string {
+  const title = "Kürzlich beendet";
+  if (!runs.length) return section(title, `<p class="empty">Keine beendeten Läufe in den letzten 24 Stunden.</p>`);
+  const rows = runs.map((r) => {
+    const issue = r.issueUrl ? `<a href="${escapeHtml(r.issueUrl)}">#${escapeHtml(r.issue)}</a>` : `#${escapeHtml(r.issue)}`;
+    return `<tr><td>${escapeHtml(r.repo)}</td><td>${issue}</td><td>${escapeHtml(r.phase)}</td><td>${escapeHtml(r.mode)}</td>`
+      + `<td>${escapeHtml(r.status)}</td><td>${escapeHtml(r.duration)}</td><td>${escapeHtml(r.endedAt)}</td></tr>`;
+  });
+  return section(title,
+    `<table>\n<thead><tr><th>Repo</th><th>Issue</th><th>Phase</th><th>Modus</th><th>Ergebnis</th><th>Dauer</th><th>Ende</th></tr></thead>\n<tbody>\n${rows.join("\n")}\n</tbody>\n</table>`);
 }
 
 export function renderStatusPage(view: StatusView): string {
@@ -135,6 +217,7 @@ th, td { text-align: left; padding: .3rem .8rem; border-bottom: 1px solid #ddd; 
 ${board}
 ${notice}
 ${jobsSection(view.jobs)}
+${recentSection(view.recent ?? [])}
 <p class="meta">Stand: ${escapeHtml(updated)} · lädt alle ${STATUS_REFRESH_SECONDS} s neu</p>
 </body>
 </html>

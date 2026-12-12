@@ -8,6 +8,10 @@ import {
   rmSync, statSync, writeFileSync, writeSync, chownSync,
 } from "node:fs";
 import { join } from "node:path";
+import {
+  boardUrl, createJobSource, createOwnerType, inspectFactoryContainers, METRICS_TAIL_BYTES, readTail, recentRuns, renderStatusPage, startStatusServer, STATUS_DOCKER_TIMEOUT_MS, statusPort,
+} from "./status.ts";
+import { createSidecar } from "./sidecar.ts";
 
 export type Config = {
   repos: string[];
@@ -33,6 +37,11 @@ export type Config = {
   /** Vorschau pro PR. Mit domain über HTTPS, sonst http://<host>:<4000+slot>.
    *  password ist optional: gesetzt → Login mit Nutzer "factory"; leer ("") oder fehlend → kein Login. */
   preview?: { host: string; domain?: string; password?: string; max?: number; memory?: string };
+  /** Port der Statusseite, nur an 127.0.0.1 gebunden. Standard: 3900 (außerhalb der Vorschau-Ports 4000+Slot) */
+  statusPort?: number;
+  /** Hostname der Statusseite im Tailnet (eigener Tailscale-Node, nur mit TS_AUTHKEY in secrets.env). Standard: software-factory.
+   *  Muss im Tailnet eindeutig sein: Der Standard gilt nur für den Einzelbetrieb, jede weitere Factory braucht einen eigenen Wert. */
+  statusHost?: string;
 };
 
 type Comment = { author: { login: string } | null; body: string; createdAt: string };
@@ -484,6 +493,7 @@ async function finish(cfg: Config, c: Container, reason?: string) {
 // ---------- Vorschau pro Pull Request (optional) ----------
 
 const CADDYFILE = "/etc/software-factory/Caddyfile";
+const STATUS_SERVE_FILE = "/etc/software-factory/status-serve.json"; // Serve-Konfiguration des Tailscale-Sidecars
 const PREVIEW_PORT = (slot: number) => 4000 + slot; // von außen erreichbar (mit Passwort, falls gesetzt)
 const INTERNAL_PORT = (slot: number) => 5000 + slot; // nur lokal, dahinter läuft die App
 let caddyHash: { password: string; hash: string } | null = null; // Hash gilt nur für das Passwort, aus dem er berechnet wurde
@@ -899,6 +909,22 @@ async function main() {
   if (process.env.CLAUDE_CODE_OAUTH_TOKEN && process.env.ANTHROPIC_API_KEY) {
     log("config:warning", { warning: "Beide Login-Arten gesetzt. Es wird nur CLAUDE_CODE_OAUTH_TOKEN an die Jobs gegeben." });
   }
+  // Statusseite im selben Prozess. Läuft nebenher und hält die Hauptschleife nicht auf.
+  // Der Besitzer-Typ des Boards (User/Organization) bestimmt die Form des Board-Links. Er wird unabhängig von initBoard
+  // ermittelt und bei jedem Tick erneut versucht, solange er für den Besitzer aus der Config unbekannt ist.
+  const ownerType = once ? null
+    : createOwnerType((owner) => run(["gh", "api", `users/${encodeURIComponent(owner)}`, "--jq", ".type"], { timeoutMs: 30_000 }), log);
+  void ownerType?.resolve(cfg.project?.owner);
+  if (!once) {
+    const jobs = createJobSource({ inspect: () => inspectFactoryContainers((args) => docker(args, undefined, STATUS_DOCKER_TIMEOUT_MS)) });
+    startStatusServer({
+      port: statusPort(cfg), log,
+      render: async () => renderStatusPage({
+        ...(await jobs()), board: boardUrl(cfg.project, ownerType?.current(cfg.project?.owner)),
+        recent: recentRuns(readTail(join(cfg.dataDir, "metrics.jsonl"), METRICS_TAIL_BYTES), Date.now()),
+      }),
+    });
+  }
   CONTAINER_UID = Number((await docker(["run", "--rm", "--entrypoint", "id", cfg.image, "-u"])).trim());
   FACTORY_LOGIN = (await gh(["api", "user", "--jq", ".login"])).trim();
   await initBoard(cfg);
@@ -907,9 +933,13 @@ async function main() {
     preview: cfg.preview ? previewLink(cfg, 1).replace(/:4001$/, ":4001…") : "aus",
     containerUid: CONTAINER_UID, repos: cfg.repos, maxParallel: cfg.maxParallel, model: cfg.model, workflow: cfg.workflow,
   });
+  // Tailscale-Sidecar für die Statusseite (nur mit TS_AUTHKEY). Fehler hier halten die Factory nicht auf.
+  const sidecar = once ? null : createSidecar({ docker: (args) => docker(args), writeFile: writeFileSync, log, serveFile: STATUS_SERVE_FILE });
   while (true) {
     try {
       cfg = loadConfig();
+      void ownerType?.resolve(cfg.project?.owner);
+      await sidecar?.ensure(cfg);
       await tick(cfg);
     } catch (e) {
       log("tick:error", { error: String(e) });

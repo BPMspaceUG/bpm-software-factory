@@ -55,6 +55,8 @@ if jq -e '.preview.host == "AUTO" or .preview.password == "AUTO"' "$CONF_DIR/con
   echo "  Vorschau: http://$IP:4001… · Login factory · Passwort in $CONF_DIR/config.json"
   echo "  Für HTTPS (empfohlen): eine Subdomain auf $IP zeigen lassen und unter preview.domain eintragen (siehe Anleitung)"
 fi
+# Eigener Tailnet-Hostname (Besitz-Marker für add-repo.sh), falls noch "AUTO"
+bash scripts/fill-tailnet-host.sh "$CONF_DIR/config.json"
 docker pull -q caddy:2-alpine >/dev/null
 
 say "Job-Image bauen (dauert beim ersten Mal ein paar Minuten)"

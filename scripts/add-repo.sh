@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Bindet ein GitHub-Repo an die Factory an: legt die Labels an, trägt das Repo in die Config ein
+# Bindet ein GitHub-Repo an die Factory an: prüft bzw. setzt den Repo-Besitz (.factory/owner.json), legt die Labels an, trägt das Repo in die Config ein
 # und verknüpft es mit dem Board. Gibt es noch kein Board, wird eins angelegt.
 #   ./scripts/add-repo.sh besitzer/repo
 # Für jedes weitere Repo einfach erneut ausführen; alle Repos teilen sich ein Board.
@@ -8,6 +8,43 @@ REPO="${1:?Aufruf: ./scripts/add-repo.sh besitzer/repo}"
 CONF="${FACTORY_CONFIG:-/etc/software-factory/config.json}"
 
 gh repo view "$REPO" --json name >/dev/null 2>&1 || { echo "Repo $REPO nicht gefunden oder kein Zugriff (gh auth status prüfen)."; exit 1; }
+
+# Repo-Besitz: Ein Repo gehört genau einer Factory-Instanz. Die Marker-Datei .factory/owner.json
+# im Standard-Branch des Repos nennt deren Hostnamen. Geprüft wird vor jeder Änderung.
+MARKER=".factory/owner.json"
+MY_HOST=""
+if [ -f "$CONF" ]; then
+  MY_HOST=$(jq -r '.tailnetHost // ""' "$CONF" 2>/dev/null) \
+    || { echo "Config $CONF ist unlesbar (kein gültiges JSON). Bitte prüfen und korrigieren."; exit 1; }
+fi
+if [ -z "$MY_HOST" ] || [ "$MY_HOST" = "AUTO" ]; then
+  echo "Eigener Hostname unbekannt: Bitte \"tailnetHost\" in $CONF setzen (z. B. mein-server.tailXXXX.ts.net, siehe 'tailscale status')."
+  exit 1
+fi
+GH_ERR=$(mktemp)
+trap 'rm -f "$GH_ERR"' EXIT
+if MARKER_B64=$(gh api "repos/$REPO/contents/$MARKER" --jq .content 2>"$GH_ERR"); then
+  OWNER_HOST=$(printf '%s' "$MARKER_B64" | base64 -d 2>/dev/null | jq -r '.host // ""' 2>/dev/null || true)
+  if [ -z "$OWNER_HOST" ]; then
+    echo "$MARKER in $REPO ist unlesbar oder enthält keinen \"host\". Bitte prüfen und korrigieren."; exit 1
+  fi
+  if [ "$OWNER_HOST" != "$MY_HOST" ]; then
+    echo "Abbruch: $REPO gehört bereits der Factory-Instanz \"$OWNER_HOST\" (laut $MARKER)."
+    echo "Entweder das Repo dort aus \"repos\" der Config entfernen und $MARKER löschen bzw. anpassen, oder das Repo dort anbinden."
+    exit 1
+  fi
+  echo "Besitz bestätigt: $REPO gehört dieser Instanz ($MY_HOST)."
+elif grep -q "HTTP 404" "$GH_ERR"; then
+  CONTENT=$(jq -cn --arg h "$MY_HOST" '{host: $h}' | base64 -w0)
+  if ! gh api -X PUT "repos/$REPO/contents/$MARKER" -f message="Factory: Repo-Besitz für $MY_HOST ($MARKER)" \
+       -f content="$CONTENT" >/dev/null 2>"$GH_ERR"; then
+    echo "Marker $MARKER konnte in $REPO nicht angelegt werden (Schreibrechte auf das Repo prüfen). Repo wurde nicht angebunden:"
+    cat "$GH_ERR"; exit 1
+  fi
+  echo "Marker $MARKER angelegt: $REPO gehört jetzt dieser Instanz ($MY_HOST)."
+else
+  echo "Marker $MARKER in $REPO konnte nicht gelesen werden:"; cat "$GH_ERR"; exit 1
+fi
 
 label() { gh label create "$1" -R "$REPO" --color "$2" --description "$3" --force >/dev/null; echo "  ✓ $1"; }
 echo "Labels in $REPO:"

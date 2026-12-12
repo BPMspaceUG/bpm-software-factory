@@ -186,6 +186,12 @@ cd /opt/software-factory
 
 Führ danach im Projekt auf deinem Rechner ebenfalls `/init` aus, damit die Factory Stack und Prüfbefehle kennt.
 
+**Repo-Besitz:** Ein Repo darf nur von einer Factory-Instanz bearbeitet werden. Voraussetzung für `new-project.sh` und `add-repo.sh`: `tailnetHost` ist auf dem Server gesetzt (`setup.sh` füllt es aus Tailscale, sonst trägst du es von Hand ein, siehe Schritt 12). `add-repo.sh` legt dafür im Standard-Branch des Repos die Datei `.factory/owner.json` an, z. B. `{"host": "mein-server.tail1234.ts.net"}` (ein eigener Commit). Der Hostname kommt aus `tailnetHost` in `/etc/software-factory/config.json`; ist das Feld leer oder noch `"AUTO"`, bricht das Skript ab, bevor es etwas ändert. Setz es dann auf den Tailnet-Namen des Servers (`tailscale status`). Steht im Marker schon dieser Server, läuft alles normal weiter.
+
+Steht im Marker ein **anderer** Hostname, bricht `add-repo.sh` mit diesem Namen ab und ändert nichts. Dann hast du zwei Möglichkeiten:
+- Das Repo soll umziehen: Auf der anderen Instanz das Repo aus `repos` in deren Config entfernen, dann `.factory/owner.json` im Repo löschen (oder den Hostnamen anpassen) und `add-repo.sh` hier erneut ausführen.
+- Das Repo bleibt, wo es ist: Bind es auf der Instanz an, die im Marker steht, und nicht hier.
+
 Für jedes weitere Projekt wiederholst du einfach einen der beiden Wege. Alle Repos landen auf demselben Board; einen Neustart der Factory brauchst du nicht.
 
 ## 9. Die erste Aufgabe übergeben
@@ -275,6 +281,9 @@ Die Konfiguration liegt in `/etc/software-factory/config.json`. Die wichtigsten 
 | `preview.password` | zufällig | Passwort für den Vorschau-Login (Nutzer `factory`). Leer (`""`) = kein Login, nur wenn die Ports nicht öffentlich erreichbar sind (z. B. reines Tailnet) |
 | `allowedUsers` | `[]` | Weitere GitHub-Nutzer, deren Antworten und Änderungswünsche die Factory annimmt. Dein eigener Login zählt immer |
 | `improve.everyDays` | `0` (aus) | Automatischer Verbesserungs-Lauf alle X Tage. Sonst nur mit `factory-improve` |
+| `tailnetHost` | `AUTO` | Tailnet-Name dieses Servers, z. B. `factory-1.tail1234.ts.net`. `add-repo.sh` trägt ihn als Besitz-Marker ins Repo ein, damit mehrere Factory-Instanzen nicht im selben Repo arbeiten |
+
+**`tailnetHost`:** `setup.sh` ersetzt `AUTO` einmalig durch den eigenen Namen aus `tailscale status --json` (ohne Punkt am Ende). Ist Tailscale nicht installiert oder liefert keinen Namen, bleibt das Feld leer und `setup.sh` gibt einen Hinweis aus. Dann trägst du den Namen von Hand ein, bevor du Repos mit `add-repo.sh` verbindest. Fehlt das Feld in einer älteren Config ganz, bekommt sie es beim nächsten `setup.sh`-Lauf auf dieselbe Weise. Ein bereits gesetzter Wert (auch ein leerer) wird nie überschrieben.
 
 Nach Änderungen: `systemctl restart software-factory`.
 

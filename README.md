@@ -71,7 +71,7 @@ Danach:
 1. **Claude-Login:** auf deinem Rechner `claude setup-token` ausführen und den Token als `CLAUDE_CODE_OAUTH_TOKEN=...` in `/etc/software-factory/secrets.env` eintragen
 2. **GitHub-Login** auf dem Server: `gh auth login -s project`
 3. **Factory starten:** `systemctl restart software-factory`
-4. **Auf deinem Rechner:** `./scripts/install-local-skills.sh`, dann `FACTORY_SERVER=root@DEINE-IP ./scripts/new-project.sh mein-projekt`. Legt das Repo aus der Vorlage an und bindet es samt Labels und Kanban-Board an die Factory an. Ein bestehendes Repo bindest du stattdessen auf dem Server mit `./scripts/add-repo.sh dein-name/dein-repo` an.
+4. **Auf deinem Rechner:** Voraussetzung: `tailnetHost` ist in `/etc/software-factory/config.json` auf dem Server gesetzt (`setup.sh` füllt es aus Tailscale, sonst von Hand eintragen). Dann `./scripts/install-local-skills.sh`, dann `FACTORY_SERVER=root@DEINE-IP ./scripts/new-project.sh mein-projekt`. Legt das Repo aus der Vorlage an und bindet es samt Labels und Kanban-Board an die Factory an. Ein bestehendes Repo bindest du stattdessen auf dem Server mit `./scripts/add-repo.sh dein-name/dein-repo` an. Dabei legt das Skript im Repo `.factory/owner.json` mit dem Hostnamen des Servers an (`tailnetHost` aus der Config); gehört das Repo laut dieser Datei schon einer anderen Factory-Instanz, bricht es ab, ohne etwas zu ändern (was dann zu tun ist: [Anleitung, Schritt 8](docs/hostinger-vps-setup.md#bestehendes-repo)).
 5. Im Projekt: Briefing in `docs/briefing.md` → `/init` → pro Feature `/write-spec` → `/to-factory`
 
 Die ausführliche Schritt-für-Schritt-Anleitung (inkl. Server bei Hostinger): [docs/hostinger-vps-setup.md](docs/hostinger-vps-setup.md).

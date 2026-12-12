@@ -8,8 +8,8 @@ import { mkdtempSync, mkdirSync, readFileSync, symlinkSync, writeFileSync, lstat
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  buildPrompt, caddyAuthChanged, caddyConfig, humanCommentsSinceFactory, lastFactoryMarker, previewHash, previewNotice, previewPassword,
-  readJobFile, redact, reworksSinceApproval, setFactoryLogin, writeJobFile, type Config,
+  buildPrompt, caddyAuthChanged, caddyConfig, humanCommentsSinceFactory, lastFactoryMarker, orphanPreviews, previewCrashStep,
+  previewHash, previewNotice, previewPassword, readJobFile, redact, reworksSinceApproval, setFactoryLogin, writeJobFile, type Config,
 } from "./main.ts";
 
 const tmp = () => mkdtempSync(join(tmpdir(), "sf-test-"));
@@ -182,6 +182,95 @@ test("Vorschau-Hash: ohne Passwort kein Hash, Cache gilt nur für sein Passwort"
   assert.equal(await previewHash(withPw(""), hasher), null);
   assert.equal(await previewHash(withPw("a"), hasher), "H(a)");
   assert.deepEqual(calls, ["a", "b", "a"]);
+});
+
+const pv = (repo: string, issue: number, slot: number, running = true) =>
+  ({ name: `sf-preview-${repo.replace("/", "-")}-${issue}`, repo, issue, sha: "abc", slot, running, startedAt: "2026-12-10T11:00:00Z" });
+
+test("Vorschauen entfernter Repos werden aufgeräumt, laufend oder beendet", () => {
+  const previews = [pv("o/weg", 1, 1), pv("o/weg", 2, 2, false), pv("o/bleibt", 3, 3)];
+  assert.deepEqual(orphanPreviews(previews, ["o/bleibt"]).map((p) => p.name), ["sf-preview-o-weg-1", "sf-preview-o-weg-2"]);
+});
+
+test("Zwei gleichzeitig entfernte Repos werden im selben Durchgang aufgeräumt", () => {
+  const previews = [pv("o/a", 1, 1), pv("o/b", 2, 2), pv("o/c", 3, 3, false)];
+  assert.deepEqual(orphanPreviews(previews, ["o/c"]).map((p) => p.repo), ["o/a", "o/b"]);
+});
+
+test("Vorschauen konfigurierter Repos bleiben unberührt", () => {
+  assert.deepEqual(orphanPreviews([pv("o/a", 1, 1, false), pv("o/b", 2, 2)], ["o/a", "o/b"]), []);
+});
+
+// Ein Durchlauf der Poll-Schleife: Container beobachten, Entscheidung, ggf. neu starten
+// Uhr fest auf 12:00; "alive" läuft seit 11:00 (stabil), "young" erst seit 11:58 (Build/Start läuft noch)
+const NOW = Date.parse("2026-12-10T12:00:00Z");
+const crashed = { sha: "s1", running: false, startedAt: "2026-12-10T11:58:00Z" };
+const alive = { sha: "s1", running: true, startedAt: "2026-12-10T11:00:00Z" };
+const young = { sha: "s1", running: true, startedAt: "2026-12-10T11:58:00Z" };
+
+test("Nach 3 Abstürzen in Folge mit gleichem sha wird die Vorschau aufgegeben und nicht mehr gestartet", () => {
+  let st = previewCrashStep(undefined, undefined, "s1").state; // erster Start
+  const actions: string[] = [];
+  for (let i = 0; i < 3; i++) {
+    const d = previewCrashStep(st, crashed, "s1");
+    actions.push(d.action);
+    st = d.state;
+  }
+  assert.deepEqual(actions, ["restart", "restart", "give-up"]);
+  assert.equal(previewCrashStep(st, undefined, "s1").action, "skip");
+});
+
+test("Neuer sha einer aufgegebenen Vorschau startet sie wieder mit frischem Zähler", () => {
+  const failed = { sha: "s1", failures: 3, failed: true };
+  const d = previewCrashStep(failed, undefined, "s2");
+  assert.equal(d.action, "start");
+  assert.deepEqual(d.state, { sha: "s2", failures: 0, failed: false });
+  // Alter Container mit altem Stand zählt nicht als Absturz des neuen Stands
+  assert.equal(previewCrashStep({ sha: "s1", failures: 2, failed: false }, crashed, "s2").action, "start");
+});
+
+test("Einzelner Absturz mit anschließendem Lauf setzt den Zähler zurück", () => {
+  let st = previewCrashStep({ sha: "s1", failures: 0, failed: false }, crashed, "s1").state;
+  assert.equal(st.failures, 1);
+  const ok = previewCrashStep(st, alive, "s1", NOW);
+  assert.equal(ok.action, "keep");
+  st = ok.state;
+  // Danach wieder zwei Abstürze: noch kein Aufgeben, nur aufeinanderfolgende zählen
+  st = previewCrashStep(st, crashed, "s1").state;
+  const d = previewCrashStep(st, crashed, "s1");
+  assert.equal(d.action, "restart");
+  assert.equal(d.state.failed, false);
+});
+
+test("Crash-Loop mit kurzer Laufzeit zwischen den Polls wird nach 3 Abstürzen aufgegeben", () => {
+  // Realistisch: npm ci + Build + Start dauert Minuten, Polls kommen alle 60 s.
+  // Der Container wird also zwischen zwei Abstürzen kurz laufend gesehen.
+  let st = previewCrashStep(undefined, undefined, "s1", NOW).state;
+  const actions: string[] = [];
+  for (let i = 0; i < 3; i++) {
+    const r = previewCrashStep(st, young, "s1", NOW);
+    actions.push(r.action);
+    st = r.state;
+    const d = previewCrashStep(st, crashed, "s1", NOW);
+    actions.push(d.action);
+    st = d.state;
+  }
+  assert.deepEqual(actions, ["keep", "restart", "keep", "restart", "keep", "give-up"]);
+  assert.equal(previewCrashStep(st, undefined, "s1", NOW).action, "skip");
+});
+
+test("Junger laufender Container lässt den Zähler unverändert", () => {
+  const st = { sha: "s1", failures: 2, failed: false };
+  assert.deepEqual(previewCrashStep(st, young, "s1", NOW), { action: "keep", state: st });
+});
+
+test("Stabil laufende Vorschau (EC-2) setzt den Zähler nach einem Absturz zurück", () => {
+  const st = { sha: "s1", failures: 2, failed: false };
+  const d = previewCrashStep(st, alive, "s1", NOW);
+  assert.equal(d.action, "keep");
+  assert.equal(d.state.failures, 0);
+  // Ein späterer Absturz ist wieder der erste
+  assert.equal(previewCrashStep(d.state, crashed, "s1", NOW).action, "restart");
 });
 
 // ---------- factory-verify ----------

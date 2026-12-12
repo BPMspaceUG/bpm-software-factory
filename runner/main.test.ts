@@ -8,8 +8,8 @@ import { mkdtempSync, mkdirSync, readFileSync, symlinkSync, writeFileSync, lstat
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  buildPrompt, caddyConfig, humanCommentsSinceFactory, lastFactoryMarker, orphanPreviews, previewCrashStep, readJobFile, redact,
-  reworksSinceApproval, setFactoryLogin, writeJobFile, type Config,
+  buildPrompt, caddyAuthChanged, caddyConfig, humanCommentsSinceFactory, lastFactoryMarker, orphanPreviews, previewCrashStep,
+  previewHash, previewNotice, previewPassword, readJobFile, redact, reworksSinceApproval, setFactoryLogin, writeJobFile, type Config,
 } from "./main.ts";
 
 const tmp = () => mkdtempSync(join(tmpdir(), "sf-test-"));
@@ -106,6 +106,82 @@ test("Caddy: mit Domain HTTPS, ohne Domain nur HTTP", () => {
   const plain = caddyConfig(cfg({ preview: { host: "1.2.3.4", password: "x" } }), [1], "HASH");
   assert.ok(plain.includes("auto_https off"));
   assert.ok(plain.includes(":4001 {"));
+});
+
+test("Vorschau-Passwort: fehlend oder leer gilt als nicht gesetzt", () => {
+  assert.equal(previewPassword(cfg()), null);
+  assert.equal(previewPassword(cfg({ preview: { host: "h" } })), null);
+  assert.equal(previewPassword(cfg({ preview: { host: "h", password: "" } })), null);
+  assert.equal(previewPassword(cfg({ preview: { host: "h", password: "geheim" } })), "geheim");
+});
+
+test("Caddy: ohne Passwort kein basic_auth, mit und ohne Domain, alle Slots", () => {
+  for (const preview of [
+    { host: "1.2.3.4" }, { host: "1.2.3.4", password: "" },
+    { host: "1.2.3.4", domain: "vorschau.example.com" }, { host: "1.2.3.4", domain: "vorschau.example.com", password: "" },
+  ]) {
+    const out = caddyConfig(cfg({ preview }), [1, 2], null);
+    assert.ok(!out.includes("basic_auth"), JSON.stringify(preview));
+    assert.ok(out.includes("reverse_proxy 127.0.0.1:5001"));
+    assert.ok(out.includes("reverse_proxy 127.0.0.1:5002"));
+  }
+});
+
+test("Caddy: mit Passwort basic_auth mit Nutzer factory in jedem Slot", () => {
+  for (const domain of [undefined, "vorschau.example.com"]) {
+    const out = caddyConfig(cfg({ preview: { host: "1.2.3.4", domain, password: "x" } }), [1, 2], "HASH");
+    assert.equal(out.split("basic_auth {\n    factory HASH\n  }\n  reverse_proxy").length - 1, 2);
+  }
+});
+
+test("Caddy: Passwort gesetzt, aber kein Hash → Fehler statt ungeschützter Vorschau", () => {
+  assert.throws(() => caddyConfig(cfg({ preview: { host: "1.2.3.4", password: "x" } }), [1], null));
+});
+
+test("Caddy: nur Passwortwechsel (leer↔gesetzt, anderes Passwort) erzwingt neues Caddyfile", () => {
+  const withPw = (password?: string) => cfg({ preview: { host: "h", password } });
+  assert.equal(caddyAuthChanged(withPw(""), undefined), true); // noch nie geschrieben
+  assert.equal(caddyAuthChanged(withPw(""), null), false);
+  assert.equal(caddyAuthChanged(withPw(undefined), null), false);
+  assert.equal(caddyAuthChanged(withPw("a"), "a"), false);
+  assert.equal(caddyAuthChanged(withPw("a"), null), true);
+  assert.equal(caddyAuthChanged(withPw(""), "a"), true);
+  assert.equal(caddyAuthChanged(withPw("b"), "a"), true);
+});
+
+test("Vorschau-Kommentar: mit Passwort unverändert mit Login-Hinweis", () => {
+  assert.equal(previewNotice(cfg({ preview: { host: "h", password: "geheim" } }), "http://h:4001"),
+    "<!-- software-factory:preview -->\n### 🔍 Vorschau zum Durchklicken\n\nhttp://h:4001\n\n" +
+    "Login: `factory` · Passwort: steht in `/etc/software-factory/config.json` auf dem Server.\n\n" +
+    "_Die Vorschau braucht nach jedem neuen Stand 1–2 Minuten zum Starten. Nach Merge oder Schließen des PRs wird sie entfernt._");
+});
+
+test("Vorschau-Kommentar: ohne Passwort (fehlend oder leer) Link, aber kein Login-Hinweis", () => {
+  for (const preview of [{ host: "h" }, { host: "h", password: "" }]) {
+    const body = previewNotice(cfg({ preview }), "http://h:4001");
+    assert.ok(body.startsWith("<!-- software-factory:preview -->\n"));
+    assert.ok(body.includes("http://h:4001"));
+    assert.ok(body.includes("ohne Login"));
+    assert.doesNotMatch(body, /Login:|Passwort|factory`|config\.json/);
+  }
+});
+
+test("Vorschau-Hash: ohne Passwort kein Hash, Cache gilt nur für sein Passwort", async () => {
+  const calls: string[] = [];
+  const hasher = async (pw: string) => { calls.push(pw); return `H(${pw})`; };
+  const withPw = (password?: string) => cfg({ preview: { host: "h", password } });
+  await previewHash(withPw("vorher"), hasher); // Cache gezielt vorbelegen, unabhängig von anderen Tests
+  calls.length = 0;
+  assert.equal(await previewHash(withPw(""), hasher), null);
+  assert.equal(await previewHash(withPw(undefined), hasher), null);
+  assert.deepEqual(calls, []);
+  assert.equal(await previewHash(withPw("a"), hasher), "H(a)");
+  assert.equal(await previewHash(withPw("a"), hasher), "H(a)");
+  assert.deepEqual(calls, ["a"]);
+  assert.equal(await previewHash(withPw("b"), hasher), "H(b)");
+  assert.equal(await previewHash(withPw(""), hasher), null);
+  assert.equal(await previewHash(withPw("a"), hasher), "H(a)");
+  assert.deepEqual(calls, ["a", "b", "a"]);
 });
 
 const pv = (repo: string, issue: number, slot: number, running = true) =>

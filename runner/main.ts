@@ -490,8 +490,43 @@ let caddyHash: { password: string; hash: string } | null = null; // Hash gilt nu
 let caddyFresh = false; // Caddy einmal pro Runner-Start neu aufsetzen (Konfiguration kann sich geändert haben)
 let caddyWrittenFor: string | null | undefined; // Passwort (null = ohne Login), mit dem das Caddyfile zuletzt geschrieben wurde
 const previewNoticePosted = new Set<string>();
+const previewCrashes = new Map<string, CrashState>(); // Schlüssel: crashKey(repo, issue)
+const crashKey = (repo: string, issue: number) => JSON.stringify([repo, issue]);
+const crashKeyParts = (key: string) => JSON.parse(key) as [string, number];
 
-type Preview = { name: string; repo: string; issue: number; sha: string; slot: number; running: boolean };
+export type Preview = { name: string; repo: string; issue: number; sha: string; slot: number; running: boolean; startedAt: string };
+
+/** Vorschauen, deren Repo nicht mehr in der Konfiguration steht (laufend oder beendet). */
+export const orphanPreviews = (previews: Preview[], repos: string[]) =>
+  previews.filter((p) => !repos.includes(p.repo));
+
+/** Absturz-Zähler einer Vorschau (pro Repo + Issue, nur im Speicher). */
+export type CrashState = { sha: string; failures: number; failed: boolean };
+export const MAX_PREVIEW_CRASHES = 3;
+/** Erst nach so langer Laufzeit gilt ein Start als "läuft durch" (npm ci + Build + Start dauern Minuten). */
+export const PREVIEW_STABLE_MINUTES = 10;
+export type CrashAction = "keep" | "start" | "restart" | "give-up" | "skip";
+
+/**
+ * Entscheidet pro Zyklus über eine gewünschte Vorschau mit Stand `sha`.
+ * `observed` ist der vorhandene Container mit diesem Stand (oder keiner).
+ * keep = läuft (Zähler erst nach PREVIEW_STABLE_MINUTES Laufzeit zurückgesetzt), start = neu anlegen, restart = abgestürzt, wegräumen und neu starten,
+ * give-up = zu oft abgestürzt, wegräumen und für diesen Stand nicht mehr starten, skip = bereits aufgegeben.
+ */
+export function previewCrashStep(state: CrashState | undefined, observed: { sha: string; running: boolean; startedAt: string } | undefined,
+  sha: string, now = Date.now()): { action: CrashAction; state: CrashState } {
+  // Neuer Stand: frischer Zähler
+  const s = state?.sha === sha ? state : { sha, failures: 0, failed: false };
+  if (!observed || observed.sha !== sha) return { action: s.failed ? "skip" : "start", state: s };
+  if (observed.running) {
+    // Erst ein stabiler Lauf unterbricht die Absturzserie; ein junger Container kann noch abstürzen
+    const stable = now - Date.parse(observed.startedAt) >= PREVIEW_STABLE_MINUTES * 60_000;
+    return { action: "keep", state: stable ? { sha, failures: 0, failed: false } : s };
+  }
+  const failures = s.failures + 1;
+  if (failures >= MAX_PREVIEW_CRASHES) return { action: "give-up", state: { sha, failures, failed: true } };
+  return { action: "restart", state: { sha, failures, failed: false } };
+}
 
 async function listPreviews(): Promise<Preview[]> {
   const names = (await docker(["ps", "-a", "--filter", "label=sf.preview=1", "--format", "{{.Names}}"])).split("\n").filter(Boolean);
@@ -499,7 +534,7 @@ async function listPreviews(): Promise<Preview[]> {
   for (const name of names) {
     const info = JSON.parse(await docker(["inspect", name]))[0];
     const l = info.Config.Labels;
-    result.push({ name, repo: l["sf.repo"], issue: Number(l["sf.issue"]), sha: l["sf.sha"], slot: Number(l["sf.slot"]), running: info.State.Running });
+    result.push({ name, repo: l["sf.repo"], issue: Number(l["sf.issue"]), sha: l["sf.sha"], slot: Number(l["sf.slot"]), running: info.State.Running, startedAt: info.State.StartedAt });
   }
   return result;
 }
@@ -562,6 +597,13 @@ async function writeCaddy(cfg: Config, previews: Preview[]) {
 
 const previewDir = (cfg: Config, name: string) => join(cfg.dataDir, "previews", name);
 
+/** Entfernt Container und Quellordner einer Vorschau und loggt den Grund. */
+async function removePreview(cfg: Config, p: Preview, event: "preview:stopped" | "preview:failed", reason: string) {
+  await docker(["rm", "-f", p.name]).catch(() => {});
+  rmSync(previewDir(cfg, p.name), { recursive: true, force: true });
+  log(event, { repo: p.repo, issue: p.issue, sha: p.sha, reason });
+}
+
 /** Startet/aktualisiert Vorschauen für offene Factory-PRs und räumt alte weg. */
 async function syncPreviews(cfg: Config, repo: string, issues: Issue[]) {
   if (!cfg.preview) return;
@@ -573,15 +615,26 @@ async function syncPreviews(cfg: Config, repo: string, issues: Issue[]) {
     if (pr) wanted.set(issue.number, { url: pr.url, number: pr.number, sha: pr.headRefOid });
   }
 
+  // Absturz-Zähler von Issues ohne offenen PR vergessen
+  for (const key of previewCrashes.keys()) {
+    const [r, nr] = crashKeyParts(key);
+    if (r === repo && !wanted.has(nr)) previewCrashes.delete(key);
+  }
+
   // Auch ein reiner Passwortwechsel in der Config schreibt das Caddyfile neu (Container bleiben stehen)
   let changed = !caddyFresh || caddyAuthChanged(cfg, caddyWrittenFor);
   // Weg mit Vorschauen ohne offenen PR, mit altem Stand oder abgestürzt
   for (const p of previews) {
     const w = wanted.get(p.issue);
-    if (!w || w.sha !== p.sha || !p.running) {
-      await docker(["rm", "-f", p.name]).catch(() => {});
-      rmSync(previewDir(cfg, p.name), { recursive: true, force: true });
-      log("preview:stopped", { repo, issue: p.issue, reason: !w ? "kein offener PR" : w.sha !== p.sha ? "neuer Stand" : "abgestürzt" });
+    let action: CrashAction = "keep";
+    if (w && w.sha === p.sha) {
+      const d = previewCrashStep(previewCrashes.get(crashKey(repo, p.issue)), p, w.sha);
+      previewCrashes.set(crashKey(repo, p.issue), d.state);
+      action = d.action;
+    }
+    if (!w || w.sha !== p.sha || action === "restart" || action === "give-up") {
+      if (action === "give-up") await removePreview(cfg, p, "preview:failed", `${MAX_PREVIEW_CRASHES} Abstürze in Folge, kein Neustart bis zum nächsten Stand`);
+      else await removePreview(cfg, p, "preview:stopped", !w ? "kein offener PR" : w.sha !== p.sha ? "neuer Stand" : "abgestürzt");
       changed = true;
     }
   }
@@ -591,6 +644,10 @@ async function syncPreviews(cfg: Config, repo: string, issues: Issue[]) {
 
   for (const [issueNr, pr] of wanted) {
     if (previews.some((p) => p.issue === issueNr)) continue;
+    // Für diesen Stand aufgegeben: kein Start, kein Slot
+    const d = previewCrashStep(previewCrashes.get(crashKey(repo, issueNr)), undefined, pr.sha);
+    previewCrashes.set(crashKey(repo, issueNr), d.state);
+    if (d.action === "skip") continue;
     const slot = Array.from({ length: max }, (_, i) => i + 1).find((s) => !usedSlots.has(s));
     if (!slot) { log("preview:no-slot", { repo, issue: issueNr }); continue; }
     usedSlots.add(slot);
@@ -629,6 +686,16 @@ async function syncPreviews(cfg: Config, repo: string, issues: Issue[]) {
     }
   }
   if (changed) await writeCaddy(cfg, await listPreviews());
+}
+
+/** Räumt einmal pro Zyklus Vorschauen von Repos weg, die aus `repos` entfernt wurden, und gibt ihre Slots frei. */
+async function cleanupOrphanPreviews(cfg: Config) {
+  // Absturz-Zähler entfernter Repos vergessen
+  for (const key of previewCrashes.keys()) if (!cfg.repos.includes(crashKeyParts(key)[0])) previewCrashes.delete(key);
+  if (!cfg.preview) return;
+  const orphans = orphanPreviews(await listPreviews(), cfg.repos);
+  for (const p of orphans) await removePreview(cfg, p, "preview:stopped", "Repo nicht mehr konfiguriert");
+  if (orphans.length) await writeCaddy(cfg, await listPreviews());
 }
 
 // ---------- Verbesserungs-Lauf ----------
@@ -809,6 +876,9 @@ async function tick(cfg: Config) {
   containers = (await listContainers()).filter((c) => c.running);
   const improving = await improveRunning(cfg);
   const slots = { free: cfg.maxParallel - containers.length - (improving ? 1 : 0) };
+
+  // Vorschauen entfernter Repos vor den Repo-Durchläufen wegräumen, damit ihre Slots frei sind
+  await cleanupOrphanPreviews(cfg).catch((e) => log("preview:error", { error: String(e) }));
 
   // Ein fehlerhaftes Repo darf die anderen nicht blockieren
   for (const repo of cfg.repos) {

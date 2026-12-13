@@ -781,7 +781,7 @@ function runCountdown(html: string) {
   assert.ok(el, "Countdown-Element vorhanden");
   const attr = (name: string) => el.match(new RegExp(` ${name}="([^"]*)"`))?.[1] ?? null;
   const node = { textContent: "", hidden: true, getAttribute: attr };
-  const button = { hidden: true, click: null as (() => void) | null, addEventListener: (type: string, fn: () => void) => { if (type === "click") button.click = fn; } };
+  const button = { hidden: true, disabled: false, click: null as (() => void) | null, addEventListener: (type: string, fn: () => void) => { if (type === "click") button.click = fn; } };
   let interval: (() => void) | null = null;
   const state = { goneTo: null as string | null, reloads: 0 };
   runInNewContext(script, {
@@ -879,7 +879,13 @@ test("Seite: Meta-Refresh und <noscript>-Hinweis nennen 30 s, DE/EN, mit und ohn
 
 test("Seite: Button „Jetzt neu laden“/„Reload now“ steht im selben Container direkt hinter dem Countdown (AK-3)", () => {
   for (const [html, label] of [[page(), "Jetzt neu laden"], [enPage(), "Reload now"]]) {
-    assert.match(bodyOf(html), new RegExp(`<div class="refresh-bar">\\s*<p id="refresh-countdown"[^>]*>[^<]*</p>\\s*<button type="button" id="refresh-now"[^>]*>${label}</button>\\s*</div>`));
+    assert.match(bodyOf(html), new RegExp(`<div class="refresh-bar">\\s*<p id="refresh-countdown"[^>]*>[^<]*</p>\\s*<button type="button" id="refresh-now"[^>]*>${label}</button>\\s*<noscript>[\\s\\S]*?</noscript>\\s*</div>`));
+  }
+});
+
+test("Seite: ohne JavaScript steht der <noscript>-Hinweis in der Countdown-Leiste statt darunter (keine leere Leiste)", () => {
+  for (const [html, hint] of [[page(), "Lädt alle 30 s neu."], [enPage(), "Reloads every 30 s."]]) {
+    assert.match(bodyOf(html), new RegExp(`<div class="refresh-bar">[\\s\\S]*?<noscript><p class="meta">${hint}</p></noscript>\\s*</div>`));
   }
 });
 
@@ -892,12 +898,18 @@ test("Button: mit JavaScript sichtbar, Klick lädt sofort neu mit demselben Ziel
   const en = runCountdown(enPage());
   assert.equal(en.button.hidden, false);
   en.button.click?.();
+  assert.equal(en.button.disabled, true, "Button nach Klick gesperrt, kein Doppelklick");
   assert.equal(en.state.reloads, 1);
   assert.equal(en.state.goneTo, "?lang=en");
   const de = runCountdown(page());
   de.button.click?.();
   assert.equal(de.state.reloads, 1);
   assert.equal(de.state.goneTo, null);
+});
+
+test("Button: deutlich sichtbarer Rahmen in beiden Themes (--ink-dim statt --line)", () => {
+  assert.match(page(), /class="refresh-now"/);
+  assert.match(page(), /\.refresh-now \{[^}]*border: 1px solid var\(--ink-dim\);/);
 });
 
 test("Seite: Countdown-Leiste umbricht auf schmalen Bildschirmen (375 px)", () => {

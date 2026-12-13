@@ -615,7 +615,7 @@ function siteFooter(lang: Lang, build: BuildInfo | undefined): string {
     + `</footer>`;
 }
 
-/** Sichtbarer Countdown bis zum Neuladen (#31), direkt unter dem Header (SF-11). Ohne JavaScript bleibt er verborgen, dann steht dort ein <noscript>-Hinweis
+/** Sichtbarer Countdown bis zum Neuladen (#31), direkt unter dem Header (SF-11). Ohne JavaScript bleibt er verborgen, dann steht in derselben Leiste ein <noscript>-Hinweis
  *  und der Meta-Refresh in <noscript> lädt neu; mit JavaScript ist der Meta-Refresh wirkungslos, also lädt nur das Skript neu (kein doppeltes Neuladen).
  *  Ziel wie beim Meta-Refresh: mit gewählter Sprache `?lang=…`, sonst dieselbe URL. Die Seite hat keine CSP, Inline-Skript läuft.
  *  Daneben der Button „Jetzt neu laden“ (SF-11.2): lädt sofort zum selben Ziel neu; ohne JavaScript bleibt er wie der Countdown verborgen. */
@@ -624,9 +624,9 @@ function refreshCountdown(lang: Lang, chosen: Lang | undefined): string {
   return `<div class="refresh-bar">\n`
     + `<p id="refresh-countdown" class="meta" hidden data-seconds="${STATUS_REFRESH_SECONDS}" data-text="${escapeHtml(t(lang, "refresh.countdown"))}"${url}>`
     + `${escapeHtml(t(lang, "refresh.countdown", { seconds: STATUS_REFRESH_SECONDS }))}</p>\n`
-    + `<button type="button" id="refresh-now" hidden>${escapeHtml(t(lang, "refresh.now"))}</button>\n`
-    + `</div>\n`
+    + `<button type="button" id="refresh-now" class="refresh-now" hidden>${escapeHtml(t(lang, "refresh.now"))}</button>\n`
     + `<noscript><p class="meta">${escapeHtml(t(lang, "refresh.noscript", { seconds: STATUS_REFRESH_SECONDS }))}</p></noscript>\n`
+    + `</div>\n`
     + `<script id="refresh-countdown-script">(function () {
   var el = document.getElementById("refresh-countdown");
   if (!el) return;
@@ -636,7 +636,7 @@ function refreshCountdown(lang: Lang, chosen: Lang | undefined): string {
   show();
   el.hidden = false;
   var btn = document.getElementById("refresh-now");
-  if (btn) { btn.hidden = false; btn.addEventListener("click", function () { clearInterval(timer); go(); }); }
+  if (btn) { btn.hidden = false; btn.addEventListener("click", function () { btn.disabled = true; clearInterval(timer); go(); }); }
   var timer = setInterval(function () {
     left--;
     if (left > 0) { show(); return; }
@@ -702,7 +702,7 @@ th, td { text-align: left; padding: .3rem .8rem; border-bottom: 1px solid var(--
 .meta, .empty { color: var(--ink-dim); font-size: .9rem; }
 .refresh-bar { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1rem; margin: 1rem 0; }
 .refresh-bar .meta { margin: 0; }
-#refresh-now { font: inherit; font-size: .8rem; padding: .2rem .6rem; color: var(--ink); background: var(--surface-2); border: 1px solid var(--line); border-radius: 4px; cursor: pointer; }
+.refresh-now { font: inherit; font-size: .8rem; padding: .2rem .6rem; color: var(--ink); background: var(--surface-2); border: 1px solid var(--ink-dim); border-radius: 4px; cursor: pointer; }
 .pr-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 22rem), 1fr)); gap: 1rem; }
 .pr-card { border: 1px solid var(--line); border-radius: 12px; padding: 1.15rem 1.2rem 1.3rem; background: var(--surface); min-width: 0; }
 .pr-card.error { border-color: var(--warn); background: var(--warn-bg); }

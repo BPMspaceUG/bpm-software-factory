@@ -703,9 +703,9 @@ th, td { text-align: left; padding: .3rem .8rem; border-bottom: 1px solid var(--
 ${siteHeader(lang)}
 ${board}
 ${notice}
+${prSection(lang, view.prCards, view.devLinks)}
 ${jobsSection(lang, view.jobs)}
 ${recentSection(lang, view.recent)}
-${prSection(lang, view.prCards, view.devLinks)}
 <p class="meta">${escapeHtml(t(lang, "meta.updated", { at: updated }))}</p>
 ${refreshCountdown(lang, opts.lang)}
 ${siteFooter(lang, opts.build)}

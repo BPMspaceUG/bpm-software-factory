@@ -815,3 +815,113 @@ test("Countdown: ohne gewählte Sprache lädt er dieselbe URL neu, Text deutsch"
   assert.equal(state.reloads, 1);
   assert.equal(state.goneTo, null);
 });
+
+// SF-8 (#34): Design-Tokens aus der Spec, Werte unabhängig vom Code als Literale abgeschrieben.
+const DARK_TOKENS: Record<string, string> = {
+  "--bg": "#12171c", "--surface": "#1a2127", "--surface-2": "#212830", "--line": "rgba(255,255,255,.09)",
+  "--ink": "#edf1f3", "--ink-dim": "#93a1ab", "--ink-faint": "#5c6a74",
+  "--accent": "#52bcc8", "--good": "#74d183", "--good-bg": "rgba(116,209,131,.14)",
+  "--warn": "#e3ab52", "--warn-bg": "rgba(227,171,82,.14)",
+};
+const LIGHT_TOKENS: Record<string, string> = {
+  "--bg": "#eef1f2", "--surface": "#ffffff", "--surface-2": "#f4f6f7", "--line": "rgba(20,33,38,.1)",
+  "--ink": "#16232a", "--ink-dim": "#55666e", "--ink-faint": "#8b9aa1",
+  "--accent": "#1b7986", "--good": "#2f8f49", "--good-bg": "rgba(47,143,73,.12)",
+  "--warn": "#a4680c", "--warn-bg": "rgba(164,104,12,.12)",
+};
+const styleOf = (html: string) => html.match(/<style>([\s\S]*?)<\/style>/)?.[1] ?? "";
+/** Inhalt des ersten {...}-Blocks ab `start`, mit Klammer-Zählung. */
+const blockAfter = (css: string, start: number) => {
+  if (start < 0) return "";
+  const open = css.indexOf("{", start);
+  let depth = 0;
+  for (let i = open; i >= 0 && i < css.length; i++) {
+    if (css[i] === "{") depth++;
+    else if (css[i] === "}" && --depth === 0) return css.slice(open + 1, i);
+  }
+  return "";
+};
+const varsIn = (block: string) => Object.fromEntries([...block.matchAll(/(--[\w-]+)\s*:\s*([^;}]+)/g)].map((m) => [m[1], m[2].trim()]));
+/** CSS ohne Kommentare und ohne die beiden Token-Definitionsblöcke. */
+const cssWithoutTokens = (input: string) => {
+  const css = input.replace(/\/\*[\s\S]*?\*\//g, "");
+  const media = css.indexOf("@media (prefers-color-scheme: light)");
+  let rest = media < 0 ? css : css.slice(0, media) + css.slice(css.indexOf("{", media) + blockAfter(css, media).length + 2);
+  const root = rest.search(/(^|\n):root\s*\{/);
+  if (root >= 0) rest = rest.slice(0, root) + rest.slice(rest.indexOf("{", root) + blockAfter(rest, root).length + 2);
+  return rest;
+};
+const rule = (css: string, selector: string) => {
+  const m = css.match(new RegExp(`(^|\\n)${selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*\\{([^}]*)\\}`));
+  return m ? m[2] : "";
+};
+
+test("Design-Tokens: Dunkel als Standard, Hell über prefers-color-scheme: light, exakte Spec-Werte (AK-2)", () => {
+  const css = styleOf(page());
+  const dark = varsIn(blockAfter(css, css.search(/(^|\n):root\s*\{/)));
+  for (const [name, value] of Object.entries(DARK_TOKENS)) assert.equal(dark[name], value, `Dunkel ${name}`);
+  const media = blockAfter(css, css.indexOf("@media (prefers-color-scheme: light)"));
+  assert.ok(media, "Hell-Block fehlt");
+  const light = varsIn(blockAfter(media, media.indexOf(":root")));
+  for (const [name, value] of Object.entries(LIGHT_TOKENS)) assert.equal(light[name], value, `Hell ${name}`);
+});
+
+test("Stylesheet: außerhalb der Token-Definitionen keine hartcodierten Farben, Seite nutzt --bg/--ink (AK-6)", () => {
+  const rest = cssWithoutTokens(styleOf(page()));
+  assert.doesNotMatch(rest, /#[0-9a-fA-F]{3,8}\b|rgba?\(|hsla?\(|(?<![\w-])(white|black)(?![\w-])/);
+  assert.doesNotMatch(rest, /--[\w-]+\s*:/, "keine weiteren Variablen-Definitionen außerhalb der Tokens");
+  const used = new Set([...rest.matchAll(/var\((--[\w-]+)/g)].map((m) => m[1]));
+  for (const name of used) assert.ok(name in DARK_TOKENS, `${name} ist kein Design-Token`);
+  const body = rule(rest, "body");
+  assert.match(body, /background:\s*var\(--bg\)/);
+  assert.match(body, /color:\s*var\(--ink\)/);
+});
+
+test("Status-Chips sind Pills in Token-Semantikfarben, Checks und Karten nutzen Tokens und Referenz-Maße (AK-4, AK-5)", () => {
+  const css = styleOf(page());
+  assert.match(rule(css, ".chip"), /border-radius:\s*999px/);
+  const colors = (selector: string) => {
+    const r = rule(css, selector);
+    return { color: r.match(/(?:^|;|\s)color:\s*var\((--[\w-]+)\)/)?.[1], bg: r.match(/background:\s*var\((--[\w-]+)\)/)?.[1] };
+  };
+  assert.deepEqual(colors(".chip.ready"), { color: "--good", bg: "--good-bg" });
+  assert.deepEqual(colors(".chip.conflict"), { color: "--warn", bg: "--warn-bg" });
+  assert.deepEqual(colors(".chip.draft"), { color: "--ink-dim", bg: "--surface-2" });
+  assert.deepEqual(colors(".chip.checking"), { color: "--warn", bg: "--warn-bg" });
+  assert.equal(colors(".checks.ok").color, "--good");
+  assert.equal(colors(".checks.failed").color, "--warn");
+  assert.equal(colors(".checks.running").color, "--warn");
+  const card = rule(css, ".pr-card");
+  assert.match(card, /padding:\s*1\.15rem 1\.2rem 1\.3rem/);
+  assert.match(card, /border-radius:\s*12px/);
+  assert.match(card, /background:\s*var\(--surface\)/);
+  assert.match(rule(css, ".pr-cards"), /minmax\(min\(100%,/, "Grid bleibt auf schmalen Bildschirmen einspaltig");
+});
+
+// SF-8 (#35): Typografie aus der Spec, Fonts-URL und Schriftfamilien unabhängig vom Code als Literale abgeschrieben.
+const FONTS_URL = "https://fonts.googleapis.com/css2?family=Big+Shoulders+Display:wght@700;800&family=Public+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap";
+const decodeAttr = (v: string) => v.replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+
+test("Typografie: <head> bindet die Google-Fonts-URL aus der Spec per <link rel=stylesheet> ein (AK-1)", () => {
+  const head = page().match(/<head>([\s\S]*?)<\/head>/)?.[1] ?? "";
+  const hrefs = [...head.matchAll(/<link\s+rel="stylesheet"\s+href="([^"]*)"/g)].map((m) => decodeAttr(m[1]));
+  assert.deepEqual(hrefs, [FONTS_URL]);
+});
+
+test("Typografie: Titel in Big Shoulders, Fließtext in Public Sans, PR-Nummern/Chips/Checks in IBM Plex Mono, jeweils mit Fallback (AK-3, EC-1)", () => {
+  const css = styleOf(page());
+  const family = (selector: string) => rule(css, selector).match(/font-family:\s*([^;}]+)/)?.[1].trim();
+  const display = "'Big Shoulders Display', system-ui, sans-serif";
+  const sans = "'Public Sans', system-ui, sans-serif";
+  const mono = "'IBM Plex Mono', system-ui, sans-serif";
+  assert.equal(family("body"), sans);
+  assert.equal(family(".pr-card h3"), display);
+  assert.equal(family(".site-header h1"), display);
+  // Die PR-Nummer ist ein Textknoten "#N" im <li> (kein eigenes Element); der PR-Titel-Link bleibt Fließtext.
+  assert.equal(family(".pr-card li"), mono);
+  assert.equal(family(".pr-card li a"), sans);
+  assert.equal(family(".chip"), mono);
+  assert.equal(family(".checks"), mono);
+  assert.equal(family(".pr-card .count"), mono);
+  for (const m of css.matchAll(/font-family:\s*([^;}]+)/g)) assert.match(m[1].trim(), /, system-ui, sans-serif$/, `Fallback fehlt: ${m[1]}`);
+});

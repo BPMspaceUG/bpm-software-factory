@@ -5,11 +5,11 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import {
-  boardUrl, createJobSource, createPrSource, fetchOpenPrs, langFromUrl, parseLang, readBuildInfo, t, TRANSLATIONS, createOwnerType, DEFAULT_STATUS_PORT, inspectFactoryContainers, jobRows, readTail, RECENT_MAX_ROWS, recentRuns, renderStatusPage, STATUS_REFRESH_SECONDS, startStatusServer, statusPort,
+  boardUrl, createJobSource, readDevLinks, createPrSource, fetchOpenPrs, langFromUrl, parseLang, readBuildInfo, t, TRANSLATIONS, createOwnerType, DEFAULT_STATUS_PORT, inspectFactoryContainers, jobRows, readTail, RECENT_MAX_ROWS, recentRuns, renderStatusPage, STATUS_REFRESH_SECONDS, startStatusServer, statusPort,
 } from "./status.ts";
 import type { AddressInfo } from "node:net";
 import { once } from "node:events";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runInNewContext } from "node:vm";
@@ -454,6 +454,8 @@ test("Footer: Copyright, Version, Commit, Commit-Datum und Build-Datum, alle Wer
 
 // --- PR-Dashboard (SF-7, #29) ---
 
+const NO_CHECKS = { total: 0, passed: 0, failed: 0, running: 0 };
+
 const rawPr = (number: number, extra: Record<string, unknown> = {}) =>
   ({ number, title: `PR ${number}`, url: `https://github.com/acme/shop/pull/${number}`, isDraft: false, mergeable: "MERGEABLE", ...extra });
 
@@ -470,11 +472,35 @@ test("PR-Liste: gh pr list liefert Nummer, Titel, Link und genau einen Chip; Dra
     ]);
   }, "acme/shop");
   assert.deepEqual(prs.map((p) => [p.number, p.state]), [[1, "ready"], [2, "conflict"], [3, "checking"], [4, "draft"], [5, "draft"]]);
-  assert.deepEqual(prs[0], { number: 1, title: "PR 1", url: "https://github.com/acme/shop/pull/1", state: "ready" });
+  assert.deepEqual(prs[0], { number: 1, title: "PR 1", url: "https://github.com/acme/shop/pull/1", state: "ready", checks: NO_CHECKS });
   assert.equal(calls.length, 1);
   assert.deepEqual(calls[0].slice(0, 4), ["pr", "list", "--repo", "acme/shop"]);
   assert.ok(calls[0].includes("--json"));
   assert.ok(calls[0].includes("open"));
+});
+
+// Checks-Zusammenfassung (SF-7, #30): statusCheckRollup enthält CheckRun (status/conclusion) und StatusContext (state).
+const run_ = (status: string, conclusion = "") => ({ __typename: "CheckRun", name: "ci", status, conclusion });
+const ctx = (state: string) => ({ __typename: "StatusContext", context: "ci/legacy", state });
+
+test("PR-Liste: Checks aus statusCheckRollup – gemischt, alle grün, keine Checks", async () => {
+  const prs = await fetchOpenPrs(async (args) => {
+    assert.match(args[args.indexOf("--json") + 1], /statusCheckRollup/);
+    return JSON.stringify([
+      rawPr(1, { statusCheckRollup: [run_("COMPLETED", "SUCCESS"), run_("COMPLETED", "FAILURE"), run_("IN_PROGRESS"), run_("QUEUED"), ctx("PENDING"), ctx("ERROR"), ctx("SUCCESS")] }),
+      rawPr(2, { statusCheckRollup: [run_("COMPLETED", "SUCCESS"), run_("COMPLETED", "SKIPPED"), run_("COMPLETED", "NEUTRAL"), ctx("SUCCESS")] }),
+      rawPr(3, { statusCheckRollup: [] }),
+      rawPr(4),
+      rawPr(5, { statusCheckRollup: [run_("COMPLETED", "TIMED_OUT"), run_("COMPLETED", "CANCELLED"), ctx("FAILURE"), ctx("EXPECTED")] }),
+    ]);
+  }, "acme/shop");
+  assert.deepEqual(prs.map((p) => p.checks), [
+    { total: 7, passed: 2, failed: 2, running: 3 },
+    { total: 4, passed: 4, failed: 0, running: 0 },
+    { total: 0, passed: 0, failed: 0, running: 0 },
+    { total: 0, passed: 0, failed: 0, running: 0 },
+    { total: 4, passed: 0, failed: 3, running: 1 },
+  ]);
 });
 
 test("PR-Liste: kaputte Antwort von GitHub ist ein Fehler", async () => {
@@ -483,7 +509,7 @@ test("PR-Liste: kaputte Antwort von GitHub ist ein Fehler", async () => {
 });
 
 const pr = (number: number, state: "ready" | "conflict" | "draft" | "checking" = "ready", title = `PR ${number}`) =>
-  ({ number, title, url: `https://github.com/acme/shop/pull/${number}`, state });
+  ({ number, title, url: `https://github.com/acme/shop/pull/${number}`, state, checks: NO_CHECKS });
 
 test("PR-Quelle: GitHub höchstens alle 60 s pro Repo, egal wie oft getickt oder gelesen wird", async () => {
   let now = NOW;
@@ -596,7 +622,7 @@ test("Seite: alle Werte von GitHub werden HTML-escaped", () => {
   const html = page({
     prCards: [{
       repo: `acme/x"><script>`, status: "ok",
-      prs: [{ number: 9, title: `<img src=x onerror=alert(1)>`, url: `https://github.com/a/b/pull/9" onclick="x`, state: "ready" }],
+      prs: [{ number: 9, title: `<img src=x onerror=alert(1)>`, url: `https://github.com/a/b/pull/9" onclick="x`, state: "ready", checks: NO_CHECKS }],
     }],
   });
   assert.doesNotMatch(withoutLogo(html), /<script>|<img/);
@@ -621,6 +647,74 @@ test("Seite: Karten auf Englisch", () => {
   assert.match(card(html, "acme/err"), /GitHub not reachable/);
   assert.match(card(html, "acme/new"), /loading/);
   assert.match(html, /Open pull requests/);
+});
+
+const checksText = (html: string) => [...html.matchAll(/<span class="checks [\w-]+">([^<]*)<\/span>/g)].map((m) => m[1]);
+
+test("Seite: pro PR eine Checks-Zusammenfassung; ohne Checks „keine CI-Checks konfiguriert“ statt einer Zahl", () => {
+  const prs = [
+    { ...pr(1), checks: { total: 3, passed: 3, failed: 0, running: 0 } },
+    { ...pr(2), checks: { total: 3, passed: 2, failed: 1, running: 0 } },
+    { ...pr(3), checks: { total: 4, passed: 2, failed: 0, running: 2 } },
+    { ...pr(4), checks: { total: 4, passed: 1, failed: 1, running: 2 } },
+    pr(5),
+  ];
+  const view = { jobs: [], board: null, updatedAt: NOW, stale: false, recent: [], prCards: [{ repo: "acme/shop", status: "ok" as const, prs }] };
+  assert.deepEqual(checksText(card(renderStatusPage(view), "acme/shop")),
+    ["3/3 grün", "1 fehlgeschlagen", "2 laufen", "1 fehlgeschlagen · 2 laufen", "keine CI-Checks konfiguriert"]);
+  assert.deepEqual(checksText(card(renderStatusPage(view, { lang: "en" }), "acme/shop")),
+    ["3/3 passed", "1 failed", "2 running", "1 failed · 2 running", "no CI checks configured"]);
+  assert.match(card(renderStatusPage(view), "acme/shop"), /class="checks failed"/);
+});
+
+// DEV-Links (SF-7, #30): runner/dev-links.json, Objekt Repo → URL.
+
+test("DEV-Links: gültige Datei liefert die http(s)-Links, andere Einträge fallen weg", () => {
+  const links = readDevLinks(() => JSON.stringify({
+    "acme/shop": "https://dev.shop.example/",
+    "acme/blog": "http://blog.dev.example:8080/x?a=1",
+    "acme/js": "javascript:alert(1)",
+    "acme/data": "data:text/html,<script>",
+    "acme/rel": "/relative",
+    "acme/num": 42,
+    "acme/kaputt": "https://",
+  }));
+  assert.deepEqual(links, { "acme/shop": "https://dev.shop.example/", "acme/blog": "http://blog.dev.example:8080/x?a=1" });
+});
+
+test("DEV-Links: fehlende oder kaputte Datei liefert keine Links, wirft nicht", () => {
+  assert.deepEqual(readDevLinks(() => { throw Object.assign(new Error("ENOENT"), { code: "ENOENT" }); }), {});
+  assert.deepEqual(readDevLinks(() => "{ kaputt"), {});
+  assert.deepEqual(readDevLinks(() => "[\"https://x.example\"]"), {});
+  assert.deepEqual(readDevLinks(() => "null"), {});
+  assert.deepEqual(readDevLinks(() => "\"https://x.example\""), {});
+});
+
+test("DEV-Links: die Datei im Repo ist gültig", () => {
+  const links = readDevLinks(() => readFileSync(join(import.meta.dirname, "dev-links.json"), "utf8"));
+  for (const url of Object.values(links)) assert.match(url, /^https?:\/\//);
+  assert.doesNotThrow(() => JSON.parse(readFileSync(join(import.meta.dirname, "dev-links.json"), "utf8")));
+});
+
+test("Seite: Button „DEV öffnen“ nur bei Repos mit Eintrag, PR-Liste immer; Link escaped, Nicht-http(s) nie", () => {
+  const view = {
+    jobs: [], board: null, updatedAt: NOW, stale: false, recent: [],
+    prCards: [
+      { repo: "acme/shop", status: "ok" as const, prs: [pr(1)] },
+      { repo: "acme/blog", status: "ok" as const, prs: [pr(2)] },
+      { repo: "acme/err", status: "error" as const, error: "boom" },
+      { repo: "acme/js", status: "ok" as const, prs: [] },
+    ],
+    devLinks: { "acme/shop": `https://dev.example/?a=1&b="x"`, "acme/err": "https://err.dev.example/", "acme/js": "javascript:alert(1)" },
+  };
+  const html = renderStatusPage(view);
+  assert.match(card(html, "acme/shop"), /<a class="dev-link" href="https:\/\/dev.example\/\?a=1&amp;b=&quot;x&quot;"[^>]*>DEV öffnen<\/a>/);
+  assert.doesNotMatch(card(html, "acme/blog"), /dev-link|DEV öffnen/);
+  assert.match(card(html, "acme/blog"), /#2 <a href=/, "ohne Eintrag erscheint die PR-Liste wie gewohnt");
+  assert.match(card(html, "acme/err"), /dev-link/, "DEV-Link hängt nicht an GitHub");
+  assert.doesNotMatch(card(html, "acme/js"), /dev-link|javascript:/);
+  assert.match(card(renderStatusPage(view, { lang: "en" }), "acme/shop"), />Open DEV<\/a>/);
+  assert.doesNotMatch(renderStatusPage({ ...view, devLinks: undefined }), /dev-link"/);
 });
 
 test("PR-Quelle: Karten folgen den Repos aus der Config", async () => {

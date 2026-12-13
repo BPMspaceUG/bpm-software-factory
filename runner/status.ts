@@ -57,6 +57,11 @@ const DE = {
   "chip.conflict": "Konflikt mit main",
   "chip.draft": "Entwurf",
   "chip.checking": "wird geprüft",
+  "checks.none": "keine CI-Checks konfiguriert",
+  "checks.green": "{passed}/{total} grün",
+  "checks.failed": "{count} fehlgeschlagen",
+  "checks.running": "{count} laufen",
+  "dev.open": "DEV öffnen",
 } as const;
 
 export type TextKey = keyof typeof DE;
@@ -100,6 +105,11 @@ export const TRANSLATIONS: Record<Lang, Record<TextKey, string>> = {
     "chip.conflict": "conflict with main",
     "chip.draft": "draft",
     "chip.checking": "checking",
+    "checks.none": "no CI checks configured",
+    "checks.green": "{passed}/{total} passed",
+    "checks.failed": "{count} failed",
+    "checks.running": "{count} running",
+    "dev.open": "Open DEV",
   },
 };
 
@@ -319,11 +329,40 @@ export function createJobSource(opts: { inspect: () => Promise<InspectedContaine
 /** Merge-Status-Chip eines offenen PRs: bereit zu mergen / Konflikt mit main / Entwurf / wird geprüft. */
 export type PrMergeState = "ready" | "conflict" | "draft" | "checking";
 
-/** Ein offener PR, wie die Karte ihn zeigt. Alle Werte sind noch nicht escaped. */
-export type OpenPr = { number: number; title: string; url: string; state: PrMergeState };
+/** CI-Checks des PR-Heads (SF-7, #30). total 0 = keine CI-Checks konfiguriert. passed + failed + running = total. */
+export type ChecksSummary = { total: number; passed: number; failed: number; running: number };
 
-/** Felder für `gh pr list --json`. Neue Angaben pro PR (etwa Checks, #30) hier ergänzen und in fetchOpenPrs abbilden. */
-export const PR_LIST_FIELDS = ["number", "title", "url", "isDraft", "mergeable"];
+/** Ein offener PR, wie die Karte ihn zeigt. Alle Werte sind noch nicht escaped. */
+export type OpenPr = { number: number; title: string; url: string; state: PrMergeState; checks: ChecksSummary };
+
+/** Felder für `gh pr list --json`. Neue Angaben pro PR hier ergänzen und in fetchOpenPrs abbilden. */
+export const PR_LIST_FIELDS = ["number", "title", "url", "isDraft", "mergeable", "statusCheckRollup"];
+
+/** Abschlüsse eines CheckRuns, die nicht als Fehler zählen (übersprungen/neutral zählt als grün). */
+const CHECK_RUN_OK = new Set(["SUCCESS", "SKIPPED", "NEUTRAL"]);
+
+/** Zusammenfassung aus `statusCheckRollup`. CheckRun: nicht COMPLETED = läuft, sonst SUCCESS/SKIPPED/NEUTRAL = grün,
+ *  jeder andere Abschluss = fehlgeschlagen. StatusContext: SUCCESS = grün, PENDING/EXPECTED = läuft, sonst fehlgeschlagen.
+ *  Keine Liste = keine Checks. */
+export function checksSummary(rollup: unknown): ChecksSummary {
+  const sum: ChecksSummary = { total: 0, passed: 0, failed: 0, running: 0 };
+  if (!Array.isArray(rollup)) return sum;
+  for (const c of rollup) {
+    if (!c || typeof c !== "object") continue;
+    let kind: "passed" | "failed" | "running";
+    const type = (c as any).__typename;
+    if (type === "StatusContext" || (type !== "CheckRun" && "state" in c && !("status" in c))) {
+      const state = (c as any).state;
+      kind = state === "SUCCESS" ? "passed" : state === "PENDING" || state === "EXPECTED" ? "running" : "failed";
+    } else {
+      const { status, conclusion } = c as any;
+      kind = status !== "COMPLETED" ? "running" : CHECK_RUN_OK.has(conclusion) ? "passed" : "failed";
+    }
+    sum.total++;
+    sum[kind]++;
+  }
+  return sum;
+}
 /** Höchstens so viele offene PRs pro Repo werden geholt. */
 export const PR_LIST_LIMIT = 100;
 
@@ -344,6 +383,7 @@ export async function fetchOpenPrs(gh: (args: string[]) => Promise<string>, repo
   if (!Array.isArray(list)) throw new Error("unerwartete Antwort von GitHub");
   return list.map((p: any) => ({
     number: Number(p?.number), title: String(p?.title ?? ""), url: String(p?.url ?? ""), state: prMergeState(p ?? {}),
+    checks: checksSummary(p?.statusCheckRollup),
   }));
 }
 
@@ -408,6 +448,31 @@ export function createPrSource(opts: {
   };
 }
 
+// --- DEV-Links (SF-7, #30) ---
+// Pro Repo optional ein Link auf die DEV-Umgebung, aus runner/dev-links.json (Objekt Repo → URL), nicht aus config.json.
+
+/** Nur absolute http(s)-URLs mit Host werden als Link ausgegeben. */
+export function isHttpUrl(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  try {
+    const u = new URL(value);
+    return (u.protocol === "http:" || u.protocol === "https:") && !!u.hostname;
+  } catch {
+    return false;
+  }
+}
+
+/** DEV-Links aus der Zuordnungsdatei. `read()` liefert den Dateiinhalt oder wirft. Fehlende oder kaputte Datei (kein
+ *  JSON-Objekt) ergibt keine Links; Einträge, die keine http(s)-URL sind, fallen weg. Wirft nie. */
+export function readDevLinks(read: () => string): Record<string, string> {
+  let data: unknown;
+  try { data = JSON.parse(read()); } catch { return {}; }
+  if (!data || typeof data !== "object" || Array.isArray(data)) return {};
+  const links: Record<string, string> = {};
+  for (const [repo, url] of Object.entries(data)) if (isHttpUrl(url)) links[repo] = url;
+  return links;
+}
+
 /** Escaped Text für HTML-Inhalt und Attributwerte. */
 export const escapeHtml = (s: unknown) => String(s)
   .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
@@ -424,6 +489,8 @@ export type StatusView = {
   recent: RunRow[];
   /** Eine Karte pro Repo aus `repos` mit den offenen PRs, aus createPrSource().cards() (SF-7, #29). Ohne Angabe kein Abschnitt. */
   prCards?: RepoPrCard[];
+  /** DEV-Link pro Repo aus readDevLinks() (SF-7, #30). Repos ohne Eintrag zeigen keinen Button. */
+  devLinks?: Record<string, string>;
 };
 
 const section = (title: string, body: string) => `<section>\n<h2>${escapeHtml(title)}</h2>\n${body}\n</section>`;
@@ -458,9 +525,25 @@ const CHIP_TEXT: Record<PrMergeState, TextKey> = {
   ready: "chip.ready", conflict: "chip.conflict", draft: "chip.draft", checking: "chip.checking",
 };
 
-function prCard(lang: Lang, c: RepoPrCard): string {
+/** Checks-Zusammenfassung eines PRs: „3/3 grün“, „1 fehlgeschlagen · 2 laufen“ oder „keine CI-Checks konfiguriert“. */
+function checksBadge(lang: Lang, c: ChecksSummary): string {
+  let cls: string;
+  let text: string;
+  if (!c.total) { cls = "none"; text = t(lang, "checks.none"); }
+  else if (!c.failed && !c.running) { cls = "ok"; text = t(lang, "checks.green", { passed: c.passed, total: c.total }); }
+  else {
+    cls = c.failed ? "failed" : "running";
+    text = [c.failed && t(lang, "checks.failed", { count: c.failed }), c.running && t(lang, "checks.running", { count: c.running })]
+      .filter(Boolean).join(" · ");
+  }
+  return `<span class="checks ${cls}">${escapeHtml(text)}</span>`;
+}
+
+function prCard(lang: Lang, c: RepoPrCard, devLinks: Record<string, string>): string {
   const open = c.status === "ok" ? `<span class="count">${escapeHtml(t(lang, "prs.open", { count: c.prs.length }))}</span>` : "";
-  const head = `<header><h3>${escapeHtml(c.repo)}</h3>${open}</header>`;
+  const dev = Object.hasOwn(devLinks, c.repo) && isHttpUrl(devLinks[c.repo])
+    ? `<a class="dev-link" href="${escapeHtml(devLinks[c.repo])}" target="_blank" rel="noopener noreferrer">${escapeHtml(t(lang, "dev.open"))}</a>` : "";
+  const head = `<header><h3>${escapeHtml(c.repo)}</h3>${open}${dev}</header>`;
   let body: string;
   if (c.status === "pending") body = `<p class="empty">${escapeHtml(t(lang, "prs.pending"))}</p>`;
   else if (c.status === "error") {
@@ -469,14 +552,14 @@ function prCard(lang: Lang, c: RepoPrCard): string {
   else {
     body = `<ul>\n${c.prs.map((p) =>
       `<li>#${escapeHtml(p.number)} <a href="${escapeHtml(p.url)}">${escapeHtml(p.title)}</a> `
-        + `<span class="chip ${p.state}">${escapeHtml(t(lang, CHIP_TEXT[p.state]))}</span></li>`).join("\n")}\n</ul>`;
+        + `<span class="chip ${p.state}">${escapeHtml(t(lang, CHIP_TEXT[p.state]))}</span> ${checksBadge(lang, p.checks)}</li>`).join("\n")}\n</ul>`;
   }
   return `<article class="pr-card ${c.status}" data-repo="${escapeHtml(c.repo)}">${head}\n${body}\n</article>`;
 }
 
-function prSection(lang: Lang, cards: RepoPrCard[] | undefined): string {
+function prSection(lang: Lang, cards: RepoPrCard[] | undefined, devLinks: Record<string, string> = {}): string {
   if (!cards) return "";
-  return section(t(lang, "prs.title"), `<div class="pr-cards">\n${cards.map((c) => prCard(lang, c)).join("\n")}\n</div>`);
+  return section(t(lang, "prs.title"), `<div class="pr-cards">\n${cards.map((c) => prCard(lang, c, devLinks)).join("\n")}\n</div>`);
 }
 
 /** Logo von bpmspace.com, wie im Taildash-Vertrag (bpm-taildash src/Layout.php). */
@@ -606,6 +689,11 @@ th, td { text-align: left; padding: .3rem .8rem; border-bottom: 1px solid var(--
 .chip.conflict { background: #fbe4e4; color: #a12d2d; }
 .chip.draft { background: #eceef1; color: #555; }
 .chip.checking { background: #fff4d6; color: #8a6d00; }
+.checks { font-size: .75rem; white-space: nowrap; color: var(--muted); }
+.checks.ok { color: #1f6a30; }
+.checks.failed { color: #a12d2d; font-weight: 600; }
+.checks.running { color: #8a6d00; }
+.dev-link { display: inline-block; padding: .15rem .6rem; border: 1px solid var(--line); border-radius: var(--radius); font-size: .8rem; white-space: nowrap; text-decoration: none; }
 </style>
 </head>
 <body>
@@ -614,7 +702,7 @@ ${board}
 ${notice}
 ${jobsSection(lang, view.jobs)}
 ${recentSection(lang, view.recent)}
-${prSection(lang, view.prCards)}
+${prSection(lang, view.prCards, view.devLinks)}
 <p class="meta">${escapeHtml(t(lang, "meta.updated", { at: updated, seconds: STATUS_REFRESH_SECONDS }))}</p>
 ${refreshCountdown(lang, opts.lang)}
 ${siteFooter(lang, opts.build)}

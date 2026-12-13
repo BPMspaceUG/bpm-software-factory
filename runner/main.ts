@@ -11,7 +11,7 @@ import { execFileSync } from "node:child_process";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  boardUrl, createJobSource, createOwnerType, createPrSource, fetchOpenPrs, inspectFactoryContainers, PR_FETCH_TIMEOUT_MS, METRICS_TAIL_BYTES, readBuildInfo, readTail, recentRuns, renderStatusPage, startStatusServer, STATUS_DOCKER_TIMEOUT_MS, statusPort,
+  boardUrl, createJobSource, createOwnerType, createPrSource, fetchOpenPrs, inspectFactoryContainers, PR_FETCH_TIMEOUT_MS, METRICS_TAIL_BYTES, readBuildInfo, readDevLinks, readTail, recentRuns, renderStatusPage, startStatusServer, STATUS_DOCKER_TIMEOUT_MS, statusPort,
 } from "./status.ts";
 import { createSidecar } from "./sidecar.ts";
 
@@ -901,6 +901,9 @@ async function tick(cfg: Config) {
   await maybeImprove(cfg, slots.free).catch((e) => log("improve:error", { error: String(e) }));
 }
 
+/** Zuordnung Repo → DEV-URL für die Statusseite (SF-7, #30), liegt neben main.ts im Repo. */
+const DEV_LINKS_FILE = join(dirname(fileURLToPath(import.meta.url)), "dev-links.json");
+
 async function main() {
   const once = process.argv.includes("--once");
   let cfg = loadConfig();
@@ -938,6 +941,9 @@ async function main() {
         ...(await jobs()), board: boardUrl(cfg.project, ownerType?.current(cfg.project?.owner)),
         recent: recentRuns(readTail(join(cfg.dataDir, "metrics.jsonl"), METRICS_TAIL_BYTES), Date.now()),
         prCards: prs.cards(),
+        // DEV-Links (SF-7, #30): bei jedem Aufruf neu gelesen, Änderungen gelten ohne Neustart. Fehlt die Datei oder
+        // ist sie kaputt, gibt es nur keine Buttons.
+        devLinks: readDevLinks(() => readFileSync(DEV_LINKS_FILE, "utf8")),
       }, { lang, build }),
     });
   }

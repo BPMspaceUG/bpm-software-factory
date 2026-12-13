@@ -7,9 +7,11 @@ import {
   appendFileSync, closeSync, constants, existsSync, fchownSync, fstatSync, mkdirSync, openSync, readFileSync, readSync,
   rmSync, statSync, writeFileSync, writeSync, chownSync,
 } from "node:fs";
-import { join } from "node:path";
+import { execFileSync } from "node:child_process";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
-  boardUrl, createJobSource, createOwnerType, inspectFactoryContainers, METRICS_TAIL_BYTES, readTail, recentRuns, renderStatusPage, startStatusServer, STATUS_DOCKER_TIMEOUT_MS, statusPort,
+  boardUrl, createJobSource, createOwnerType, createPrSource, fetchOpenPrs, inspectFactoryContainers, PR_FETCH_TIMEOUT_MS, METRICS_TAIL_BYTES, readBuildInfo, readDevLinks, readTail, recentRuns, renderStatusPage, startStatusServer, STATUS_DOCKER_TIMEOUT_MS, statusPort,
 } from "./status.ts";
 import { createSidecar } from "./sidecar.ts";
 
@@ -899,6 +901,14 @@ async function tick(cfg: Config) {
   await maybeImprove(cfg, slots.free).catch((e) => log("improve:error", { error: String(e) }));
 }
 
+/** Verzeichnis von main.ts im Git-Checkout des Runners. */
+const RUNNER_DIR = dirname(fileURLToPath(import.meta.url));
+/** Zuordnung Repo → DEV-URL für die Statusseite (SF-7, #30), liegt neben main.ts im Repo. */
+const DEV_LINKS_FILE = join(RUNNER_DIR, "dev-links.json");
+/** So oft schaut der Takt der PR-Karten nach fälligen Repos; GitHub fragt createPrSource pro Repo trotzdem höchstens
+ *  alle PR_FETCH_INTERVAL_MS. */
+const PR_TICK_INTERVAL_MS = 10_000;
+
 async function main() {
   const once = process.argv.includes("--once");
   let cfg = loadConfig();
@@ -917,12 +927,29 @@ async function main() {
   void ownerType?.resolve(cfg.project?.owner);
   if (!once) {
     const jobs = createJobSource({ inspect: () => inspectFactoryContainers((args) => docker(args, undefined, STATUS_DOCKER_TIMEOUT_MS)) });
+    // Footer der Statusseite: einmal beim Start aus dem Git-Checkout des Runners, Build-Datum = jetzt (SF-7).
+    const build = readBuildInfo((args) => execFileSync("git", args, {
+      cwd: RUNNER_DIR, encoding: "utf8", timeout: 5_000, stdio: ["ignore", "pipe", "ignore"],
+    }), Date.now());
+    // PR-Karten (SF-7, #29): eigener Takt, unabhängig von Seitenaufrufen und Hauptschleife (PR_TICK_INTERVAL_MS).
+    // Die Seite liest nur den zuletzt geholten Stand. Das Zeitlimit beendet den gh-Prozess (run), nicht createPrSource.
+    const prs = createPrSource({
+      repos: () => cfg.repos, log,
+      fetch: (repo) => fetchOpenPrs((args) => run(["gh", ...args], { timeoutMs: PR_FETCH_TIMEOUT_MS }), repo),
+    });
+    const tickPrs = () => { prs.tick().catch((e) => log("status:prs-error", { error: String(e) })); };
+    tickPrs();
+    setInterval(tickPrs, PR_TICK_INTERVAL_MS);
     startStatusServer({
       port: statusPort(cfg), log,
-      render: async () => renderStatusPage({
+      render: async (lang) => renderStatusPage({
         ...(await jobs()), board: boardUrl(cfg.project, ownerType?.current(cfg.project?.owner)),
         recent: recentRuns(readTail(join(cfg.dataDir, "metrics.jsonl"), METRICS_TAIL_BYTES), Date.now()),
-      }),
+        prCards: prs.cards(),
+        // DEV-Links (SF-7, #30): bei jedem Aufruf neu gelesen, Änderungen gelten ohne Neustart. Fehlt die Datei oder
+        // ist sie kaputt, gibt es nur keine Buttons.
+        devLinks: readDevLinks(() => readFileSync(DEV_LINKS_FILE, "utf8")),
+      }, { lang, build }),
     });
   }
   CONTAINER_UID = Number((await docker(["run", "--rm", "--entrypoint", "id", cfg.image, "-u"])).trim());

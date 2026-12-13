@@ -5,13 +5,14 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import {
-  boardUrl, createJobSource, createOwnerType, DEFAULT_STATUS_PORT, inspectFactoryContainers, jobRows, readTail, RECENT_MAX_ROWS, recentRuns, renderStatusPage, STATUS_REFRESH_SECONDS, startStatusServer, statusPort,
+  boardUrl, createJobSource, formatRuntime, readDevLinks, createPrSource, fetchOpenPrs, langFromUrl, parseLang, readBuildInfo, t, TRANSLATIONS, createOwnerType, DEFAULT_STATUS_PORT, inspectFactoryContainers, jobRows, readTail, RECENT_MAX_ROWS, recentRuns, renderStatusPage, STATUS_REFRESH_SECONDS, startStatusServer, statusPort,
 } from "./status.ts";
 import type { AddressInfo } from "node:net";
 import { once } from "node:events";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { runInNewContext } from "node:vm";
 
 const NOW = Date.parse("2026-12-11T12:00:00Z");
 const box = (name: string, labels: Record<string, string>, running = true, startedAt = "2026-12-11T11:00:00Z") =>
@@ -30,9 +31,17 @@ test("Statusseite: nur laufende Factory-Jobs, ohne Caddy, Vorschau und Verbesser
     job("acme/blog", 4, "accept", "rework", "2026-12-11T10:30:00Z"),
   ], NOW);
   assert.deepEqual(rows, [
-    { repo: "acme/shop", issue: "12", issueUrl: "https://github.com/acme/shop/issues/12", phase: "check", mode: "new", runtime: "5 min" },
-    { repo: "acme/blog", issue: "4", issueUrl: "https://github.com/acme/blog/issues/4", phase: "accept", mode: "rework", runtime: "1 h 30 min" },
+    { repo: "acme/shop", issue: "12", issueUrl: "https://github.com/acme/shop/issues/12", phase: "check", mode: "new", runtimeMs: 5 * 60_000 },
+    { repo: "acme/blog", issue: "4", issueUrl: "https://github.com/acme/blog/issues/4", phase: "accept", mode: "rework", runtimeMs: 90 * 60_000 },
   ]);
+});
+
+test("Laufzeit: kurz und lesbar in der Sprache der Seite, EN hängt nie an deutschem Text", () => {
+  assert.equal(formatRuntime(30_000, "de"), "unter 1 min");
+  assert.equal(formatRuntime(30_000, "en"), "under 1 min");
+  assert.equal(formatRuntime(Number.NaN, "en"), "under 1 min");
+  assert.equal(formatRuntime(5 * 60_000, "de"), "5 min");
+  assert.equal(formatRuntime(90 * 60_000, "en"), "1 h 30 min");
 });
 
 test("Board-Link aus project.owner/project.number, ohne project kein Link (AK-3)", () => {
@@ -92,6 +101,8 @@ test("Status-Port: Standard außerhalb der Vorschau-Ports, Config-Wert gewinnt",
   assert.equal(statusPort({ statusPort: 8123 }), 8123);
 });
 
+/** Seite ohne die festen BPM-Space-Logos aus Header und Footer, damit Escaping-Tests jedes andere <img> finden. */
+const withoutLogo = (html: string) => html.replace(/<img src="https:\/\/www\.bpmspace\.com\/assets\/img\/bpmspace_weblogo\.png" alt="BPMspace">/g, "");
 const page = (extra: Partial<Parameters<typeof renderStatusPage>[0]> = {}) =>
   renderStatusPage({ jobs: [], board: null, updatedAt: NOW, stale: false, recent: [], ...extra });
 
@@ -123,7 +134,7 @@ test("Seite: Label-Werte werden HTML-escaped", () => {
     "sf.phase": "<b>build</b>", "sf.mode": "a&b'c",
   });
   const html = page({ jobs: jobRows([evil], NOW) });
-  assert.doesNotMatch(html, /<script>|<img|<b>/);
+  assert.doesNotMatch(withoutLogo(html), /<script>|<img|<b>/);
   assert.match(html, /&lt;script&gt;alert\(&quot;r&quot;\)&lt;\/script&gt;/);
   assert.match(html, /1&quot;&gt;&lt;img src=x onerror=alert\(1\)&gt;/);
   assert.match(html, /a&amp;b&#39;c/);
@@ -244,9 +255,9 @@ test("Kürzlich beendet: Einträge der letzten 24 h, neueste zuerst, ältere fal
     metric("2026-12-10T12:30:00Z", { issue: 4 }), // gerade noch innerhalb
   ].join("\n") + "\n";
   assert.deepEqual(recentRuns(text, NOW), [
-    { repo: "acme/blog", issue: "3", issueUrl: "https://github.com/acme/blog/issues/3", phase: "accept", mode: "rework", status: "review", duration: "1 h 30 min", endedAt: "2026-12-11 11:30 UTC" },
-    { repo: "acme/shop", issue: "2", issueUrl: "https://github.com/acme/shop/issues/2", phase: "check", mode: "retry", status: "approved", duration: "unter 1 min", endedAt: "2026-12-11 09:00 UTC" },
-    { repo: "acme/shop", issue: "4", issueUrl: "https://github.com/acme/shop/issues/4", phase: "build", mode: "new", status: "accepting", duration: "12 min", endedAt: "2026-12-10 12:30 UTC" },
+    { repo: "acme/blog", issue: "3", issueUrl: "https://github.com/acme/blog/issues/3", phase: "accept", mode: "rework", status: "review", durationMs: 5_400_000, endedAt: "2026-12-11 11:30 UTC" },
+    { repo: "acme/shop", issue: "2", issueUrl: "https://github.com/acme/shop/issues/2", phase: "check", mode: "retry", status: "approved", durationMs: 42_000, endedAt: "2026-12-11 09:00 UTC" },
+    { repo: "acme/shop", issue: "4", issueUrl: "https://github.com/acme/shop/issues/4", phase: "build", mode: "new", status: "accepting", durationMs: 754_000, endedAt: "2026-12-10 12:30 UTC" },
   ]);
 });
 
@@ -263,7 +274,7 @@ test("Kürzlich beendet: leere Datei, kaputte und unvollständige Zeilen ergeben
     '{"t":"2026-12-11T11:5', // abgeschnittene letzte Zeile
   ].join("\n");
   assert.deepEqual(recentRuns(text, NOW), [
-    { repo: "acme/shop", issue: "7", issueUrl: "https://github.com/acme/shop/issues/7", phase: "build", mode: "–", status: "accepting", duration: "–", endedAt: "2026-12-11 11:00 UTC" },
+    { repo: "acme/shop", issue: "7", issueUrl: "https://github.com/acme/shop/issues/7", phase: "build", mode: "–", status: "accepting", durationMs: null, endedAt: "2026-12-11 11:00 UTC" },
   ]);
 });
 
@@ -297,7 +308,7 @@ test("Seite: Werte aus metrics.jsonl werden HTML-escaped (AK-5)", () => {
     repo: `<script>x</script>`, issue: `1"><img src=x>`, phase: "<b>p</b>", mode: "a&b", status: `'"`,
   }), NOW);
   const html = page({ recent });
-  assert.doesNotMatch(html, /<script>|<img|<b>/);
+  assert.doesNotMatch(withoutLogo(html), /<script>|<img|<b>/);
   assert.match(html, /&lt;script&gt;x&lt;\/script&gt;/);
   assert.match(html, /#1&quot;&gt;&lt;img src=x&gt;/);
   assert.match(html, /a&amp;b/);
@@ -338,4 +349,469 @@ test("Kürzlich beendet: Einträge mehr als 5 min in der Zukunft fallen weg, kle
     metric("2027-01-01T00:00:00Z", { issue: 3 }), // weit in der Zukunft: fällt weg
   ].join("\n");
   assert.deepEqual(recentRuns(text, NOW).map((r) => r.issue), ["1"]);
+});
+
+// --- SF-7 (#28): Header/Footer nach Taildash-Vertrag, EN/DE, Build-Info ---
+
+test("Sprache: Standard DE, ?lang=en ergibt EN, unbekannte oder fehlende Werte fallen ohne Fehler auf DE zurück", () => {
+  assert.equal(parseLang(undefined), "de");
+  assert.equal(parseLang("en"), "en");
+  assert.equal(parseLang("EN"), "en");
+  assert.equal(parseLang("de"), "de");
+  for (const bad of ["fr", "", "<script>", null, 42, ["en"]]) assert.equal(parseLang(bad), "de", String(bad));
+  assert.equal(langFromUrl("/"), "de");
+  assert.equal(langFromUrl("/?lang=en"), "en");
+  assert.equal(langFromUrl("/?x=1&lang=en"), "en");
+  assert.equal(langFromUrl("/?lang=xx"), "de");
+  assert.equal(langFromUrl(undefined), "de");
+  assert.equal(langFromUrl("//%%%"), "de");
+});
+
+test("Übersetzung: t(lang, key) liefert den Text der Sprache, Platzhalter werden ersetzt, jede Sprache hat alle Schlüssel", () => {
+  assert.equal(t("de", "jobs.title"), "Laufende Jobs");
+  assert.equal(t("en", "jobs.title"), "Running jobs");
+  assert.equal(t("en", "meta.updated", { at: "X" }), "Updated: X");
+  assert.deepEqual(Object.keys(TRANSLATIONS.en).sort(), Object.keys(TRANSLATIONS.de).sort());
+});
+
+test("Seite: ohne Sprache deutsch, Header mit BPM-Space-Logo und EN/DE-Umschalter (DE aktiv)", () => {
+  const html = page();
+  assert.match(html, /<html lang="de">/);
+  assert.match(html, /<header class="site-header">/);
+  assert.match(html, /<img src="https:\/\/www\.bpmspace\.com\/assets\/img\/bpmspace_weblogo\.png" alt="BPMspace">/);
+  assert.match(html, /<div class="langs" role="group"[^>]*>/);
+  assert.match(html, /<a href="\?lang=en" lang="en" hreflang="en"[^>]*>EN<\/a>/);
+  assert.match(html, /<a href="\?lang=de" lang="de" hreflang="de"[^>]*aria-current="true"[^>]*>DE<\/a>/);
+});
+
+test("Seite: mit EN sind alle festen Texte englisch, auch Job-Tabellen, Hinweise und Stand-Zeile", () => {
+  const jobs = jobRows([job("acme/shop", 12, "build", "new", "2026-12-11T11:59:30Z")], NOW);
+  const recent = recentRuns(metric("2026-12-11T11:30:00Z", { seconds: 10 }), NOW);
+  const en = renderStatusPage({ jobs, board: "https://github.com/orgs/acme/projects/3", updatedAt: NOW, stale: true, recent }, { lang: "en" });
+  assert.match(en, /<html lang="en">/);
+  for (const text of ["<h2>Running jobs</h2>", "<h2>Recently finished</h2>", "<th>Mode</th>", "<th>Runtime</th>", "<th>Result</th>",
+    "<th>Duration</th>", "<th>Ended</th>", "Open board", "out of date", "Updated: 2026-12-11 12:00:00 UTC",
+    "<td>under 1 min</td>"]) assert.ok(en.includes(text), text);
+  for (const de of ["Laufende", "Kürzlich", "Modus", "Laufzeit", "Ergebnis", "Dauer", "Zum Board", "nicht aktuell", "Stand:", "lädt", "unter 1 min", "unbekannt"]) {
+    assert.ok(!en.includes(de), de);
+  }
+  assert.match(en, /<a href="\?lang=en"[^>]*aria-current="true"[^>]*>EN<\/a>/);
+  const empty = renderStatusPage({ jobs: [], board: null, updatedAt: null, stale: false, recent: [] }, { lang: "en" });
+  for (const text of ["No running jobs.", "No finished runs in the last 24 hours.", "not determined yet"]) assert.ok(empty.includes(text), text);
+});
+
+test("Seite: das automatische Neuladen behält die gewählte Sprache", () => {
+  const view = { jobs: [], board: null, updatedAt: NOW, stale: false, recent: [] };
+  assert.match(renderStatusPage(view, { lang: "en" }), new RegExp(`<meta http-equiv="refresh" content="${STATUS_REFRESH_SECONDS}; url=\\?lang=en">`));
+  assert.match(renderStatusPage(view, { lang: "de" }), new RegExp(`<meta http-equiv="refresh" content="${STATUS_REFRESH_SECONDS}; url=\\?lang=de">`));
+});
+
+test("Server: übergibt die Sprache aus ?lang= an render, ungültige Werte ergeben DE", async () => {
+  const server = startStatusServer({ port: 0, render: async (lang) => `lang=${lang}`, log: () => {} });
+  await once(server, "listening");
+  const { port } = server.address() as AddressInfo;
+  try {
+    assert.equal(await (await fetch(`http://127.0.0.1:${port}/?lang=en`)).text(), "lang=en");
+    assert.equal(await (await fetch(`http://127.0.0.1:${port}/?lang=xx`)).text(), "lang=de");
+    assert.equal(await (await fetch(`http://127.0.0.1:${port}/`)).text(), "lang=de");
+  } finally {
+    server.close();
+  }
+});
+
+const fakeGit = (answers: Record<string, string>) => (args: string[]) => {
+  const key = args.join(" ");
+  if (!(key in answers)) throw new Error(`unerwarteter git-Aufruf: ${key}`);
+  return answers[key];
+};
+
+test("Build-Info: Version, Commit und Commit-Datum aus git, Build-Datum ist der Runner-Start", () => {
+  const build = readBuildInfo(fakeGit({
+    "describe --always": "v1.2-3-gabc1234\n", "rev-parse --short HEAD": "abc1234\n", "log -1 --format=%cI": "2026-12-12T08:15:00+01:00\n",
+  }), NOW);
+  assert.deepEqual(build, { version: "v1.2-3-gabc1234", sha: "abc1234", commitDate: "2026-12-12 07:15 UTC", buildDate: "2026-12-11 12:00 UTC" });
+});
+
+test("Build-Info: ohne git (oder mit leerer Ausgabe) unbekannt statt Fehler, im Footer „unbekannt“/„unknown“", () => {
+  const build = readBuildInfo(() => { throw new Error("git: not found"); }, NOW);
+  assert.deepEqual(build, { version: null, sha: null, commitDate: null, buildDate: "2026-12-11 12:00 UTC" });
+  assert.equal(readBuildInfo(fakeGit({ "describe --always": "", "rev-parse --short HEAD": " \n", "log -1 --format=%cI": "kaputt" }), NOW).commitDate, null);
+  const view = { jobs: [], board: null, updatedAt: NOW, stale: false, recent: [] };
+  const footer = (html: string) => html.slice(html.indexOf(`<footer class="site-footer">`), html.indexOf("</footer>"));
+  const de = footer(renderStatusPage(view, { lang: "de", build }));
+  assert.match(de, /© BPMspace/);
+  assert.match(de, /Version <code>unbekannt<\/code>/);
+  assert.match(de, /Commit <code>unbekannt<\/code> vom unbekannt/);
+  assert.match(de, /2026-12-11 12:00 UTC/);
+  const en = footer(renderStatusPage(view, { lang: "en", build }));
+  assert.match(en, /Version <code>unknown<\/code>/);
+  assert.match(en, /Commit <code>unknown<\/code> from unknown/);
+  assert.doesNotMatch(en, /unbekannt/);
+  assert.match(en, /Built 2026-12-11 12:00 UTC/);
+});
+
+test("Footer: Copyright, Version, Commit, Commit-Datum und Build-Datum, alle Werte HTML-escaped", () => {
+  const build = { version: `<script>v</script>`, sha: `a"b`, commitDate: "2026-12-12 07:15 UTC", buildDate: "2026-12-11 12:00 UTC" };
+  const html = renderStatusPage({ jobs: [], board: null, updatedAt: NOW, stale: false, recent: [] }, { lang: "de", build });
+  const footer = html.slice(html.indexOf(`<footer class="site-footer">`), html.indexOf("</footer>"));
+  assert.match(footer, /<img src="https:\/\/www\.bpmspace\.com\/assets\/img\/bpmspace_weblogo\.png" alt="BPMspace">/);
+  assert.match(footer, /Version <code>&lt;script&gt;v&lt;\/script&gt;<\/code>/);
+  assert.match(footer, /Commit <code>a&quot;b<\/code> vom 2026-12-12 07:15 UTC/);
+  assert.match(footer, /Gebaut 2026-12-11 12:00 UTC/);
+  assert.doesNotMatch(withoutLogo(html), /<script>/);
+});
+
+// --- PR-Dashboard (SF-7, #29) ---
+
+const NO_CHECKS = { total: 0, passed: 0, failed: 0, running: 0 };
+
+const rawPr = (number: number, extra: Record<string, unknown> = {}) =>
+  ({ number, title: `PR ${number}`, url: `https://github.com/acme/shop/pull/${number}`, isDraft: false, mergeable: "MERGEABLE", ...extra });
+
+test("PR-Liste: gh pr list liefert Nummer, Titel, Link und genau einen Chip; Draft ist immer Entwurf", async () => {
+  const calls: string[][] = [];
+  const prs = await fetchOpenPrs(async (args) => {
+    calls.push(args);
+    return JSON.stringify([
+      rawPr(1),
+      rawPr(2, { mergeable: "CONFLICTING" }),
+      rawPr(3, { mergeable: "UNKNOWN" }),
+      rawPr(4, { isDraft: true, mergeable: "MERGEABLE" }),
+      rawPr(5, { isDraft: true, mergeable: "CONFLICTING" }),
+    ]);
+  }, "acme/shop");
+  assert.deepEqual(prs.map((p) => [p.number, p.state]), [[1, "ready"], [2, "conflict"], [3, "checking"], [4, "draft"], [5, "draft"]]);
+  assert.deepEqual(prs[0], { number: 1, title: "PR 1", url: "https://github.com/acme/shop/pull/1", state: "ready", checks: NO_CHECKS });
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0].slice(0, 4), ["pr", "list", "--repo", "acme/shop"]);
+  assert.ok(calls[0].includes("--json"));
+  assert.ok(calls[0].includes("open"));
+});
+
+// Checks-Zusammenfassung (SF-7, #30): statusCheckRollup enthält CheckRun (status/conclusion) und StatusContext (state).
+const run_ = (status: string, conclusion = "") => ({ __typename: "CheckRun", name: "ci", status, conclusion });
+const ctx = (state: string) => ({ __typename: "StatusContext", context: "ci/legacy", state });
+
+test("PR-Liste: Checks aus statusCheckRollup – gemischt, alle grün, keine Checks", async () => {
+  const prs = await fetchOpenPrs(async (args) => {
+    assert.match(args[args.indexOf("--json") + 1], /statusCheckRollup/);
+    return JSON.stringify([
+      rawPr(1, { statusCheckRollup: [run_("COMPLETED", "SUCCESS"), run_("COMPLETED", "FAILURE"), run_("IN_PROGRESS"), run_("QUEUED"), ctx("PENDING"), ctx("ERROR"), ctx("SUCCESS")] }),
+      rawPr(2, { statusCheckRollup: [run_("COMPLETED", "SUCCESS"), run_("COMPLETED", "SKIPPED"), run_("COMPLETED", "NEUTRAL"), ctx("SUCCESS")] }),
+      rawPr(3, { statusCheckRollup: [] }),
+      rawPr(4),
+      rawPr(5, { statusCheckRollup: [run_("COMPLETED", "TIMED_OUT"), run_("COMPLETED", "CANCELLED"), ctx("FAILURE"), ctx("EXPECTED")] }),
+    ]);
+  }, "acme/shop");
+  assert.deepEqual(prs.map((p) => p.checks), [
+    { total: 7, passed: 2, failed: 2, running: 3 },
+    { total: 4, passed: 4, failed: 0, running: 0 },
+    { total: 0, passed: 0, failed: 0, running: 0 },
+    { total: 0, passed: 0, failed: 0, running: 0 },
+    { total: 4, passed: 0, failed: 3, running: 1 },
+  ]);
+});
+
+test("PR-Liste: kaputte Antwort von GitHub ist ein Fehler", async () => {
+  await assert.rejects(fetchOpenPrs(async () => "kein json", "acme/shop"));
+  await assert.rejects(fetchOpenPrs(async () => JSON.stringify({ message: "API rate limit exceeded" }), "acme/shop"));
+});
+
+const pr = (number: number, state: "ready" | "conflict" | "draft" | "checking" = "ready", title = `PR ${number}`) =>
+  ({ number, title, url: `https://github.com/acme/shop/pull/${number}`, state, checks: NO_CHECKS });
+
+test("PR-Quelle: GitHub höchstens alle 60 s pro Repo, egal wie oft getickt oder gelesen wird", async () => {
+  let now = NOW;
+  const asked: string[] = [];
+  const source = createPrSource({
+    repos: () => ["acme/shop", "acme/blog"], now: () => now, log: () => {},
+    fetch: async (repo) => { asked.push(repo); return [pr(1)]; },
+  });
+  assert.deepEqual(source.cards().map((c) => [c.repo, c.status]), [["acme/shop", "pending"], ["acme/blog", "pending"]]);
+  assert.deepEqual(asked, [], "Lesen fragt GitHub nie");
+
+  await source.tick();
+  assert.deepEqual(asked, ["acme/shop", "acme/blog"]);
+  for (let i = 0; i < 5; i++) { now += 10_000; await source.tick(); source.cards(); }
+  assert.deepEqual(asked, ["acme/shop", "acme/blog"], "innerhalb von 60 s keine weitere Abfrage");
+  now += 10_000;
+  await source.tick();
+  assert.deepEqual(asked, ["acme/shop", "acme/blog", "acme/shop", "acme/blog"]);
+  assert.deepEqual(source.cards()[0], { repo: "acme/shop", status: "ok", prs: [pr(1)] });
+});
+
+test("PR-Quelle: laufende Abfrage wird nicht verdoppelt", async () => {
+  let release!: () => void;
+  let count = 0;
+  const source = createPrSource({
+    repos: () => ["acme/shop"], now: () => NOW, log: () => {},
+    fetch: () => { count++; return new Promise((r) => { release = () => r([]); }); },
+  });
+  const first = source.tick();
+  void source.tick();
+  release();
+  await first;
+  assert.equal(count, 1);
+});
+
+test("PR-Quelle: Fehler und Zeitlimit treffen nur die Karte dieses Repos, nächster Zyklus versucht erneut", async () => {
+  let now = NOW;
+  let failShop = true;
+  const logs: string[] = [];
+  const source = createPrSource({
+    repos: () => ["acme/shop", "acme/blog", "acme/slow"], now: () => now, log: (e) => logs.push(e),
+    fetch: async (repo) => {
+      if (repo === "acme/slow") throw new Error("gh pr list: Zeitlimit überschritten");
+      if (repo === "acme/shop" && failShop) throw new Error("gh: API rate limit exceeded");
+      return [pr(7)];
+    },
+  });
+  await source.tick();
+  const [shop, blog, slow] = source.cards();
+  assert.equal(shop.status, "error");
+  assert.match((shop as any).error, /rate limit/);
+  assert.deepEqual(blog, { repo: "acme/blog", status: "ok", prs: [pr(7)] });
+  assert.equal(slow.status, "error");
+  assert.ok(logs.includes("status:prs-error"));
+
+  failShop = false;
+  now += 30_000;
+  await source.tick();
+  assert.equal(source.cards()[0].status, "error", "vor Ablauf von 60 s kein neuer Versuch");
+  now += 30_000;
+  await source.tick();
+  assert.deepEqual(source.cards()[0], { repo: "acme/shop", status: "ok", prs: [pr(7)] });
+});
+
+/** Die Karte eines Repos aus der Seite (von <article data-repo="…"> bis </article>). */
+const card = (html: string, repo: string) => html.match(new RegExp(`<article class="pr-card[^"]*" data-repo="${repo}">[\\s\\S]*?</article>`))?.[0] ?? "";
+
+test("Seite: eine Karte pro Repo mit „X offen“ (Drafts zählen mit), PRs mit Nummer, Link und genau einem Chip", () => {
+  const html = page({
+    jobs: jobRows([job("acme/shop", 12)], NOW),
+    prCards: [
+      { repo: "acme/shop", status: "ok", prs: [pr(1), pr(2, "conflict"), pr(3, "draft"), pr(4, "checking")] },
+      { repo: "acme/blog", status: "ok", prs: [] },
+    ],
+  });
+  assert.equal(html.match(/<article class="pr-card/g)?.length, 2);
+  const shop = card(html, "acme/shop");
+  assert.match(shop, /acme\/shop/);
+  assert.match(shop, /4 offen/);
+  assert.match(shop, /#1 <a href="https:\/\/github.com\/acme\/shop\/pull\/1">PR 1<\/a>/);
+  const chips = [...shop.matchAll(/<span class="chip [\w-]+">([^<]*)<\/span>/g)].map((m) => m[1]);
+  assert.deepEqual(chips, ["bereit zu mergen", "Konflikt mit main", "Entwurf", "wird geprüft"]);
+  const blog = card(html, "acme/blog");
+  assert.match(blog, /0 offen/);
+  assert.match(blog, /Kein Rückstand/);
+  assert.doesNotMatch(blog, /<li/);
+  assert.match(html, /<td>acme\/shop<\/td>/, "Job-Tabelle bleibt");
+  assert.ok(html.indexOf("Kürzlich beendet") < html.indexOf(`<article class="pr-card`), "Karten unter den Job-Tabellen");
+});
+
+test("Seite: Fehler betrifft nur die Karte des Repos, Fehlertext escaped; noch nicht geladen ist kein Fehler", () => {
+  const html = page({
+    jobs: jobRows([job("acme/shop", 12)], NOW),
+    prCards: [
+      { repo: "acme/shop", status: "error", error: `<script>x</script> rate limit` },
+      { repo: "acme/blog", status: "ok", prs: [pr(5)] },
+      { repo: "acme/new", status: "pending" },
+    ],
+  });
+  assert.match(card(html, "acme/shop"), /GitHub-Abfrage fehlgeschlagen/);
+  assert.match(card(html, "acme/shop"), /&lt;script&gt;x&lt;\/script&gt; rate limit/);
+  assert.doesNotMatch(card(html, "acme/blog"), /fehlgeschlagen/);
+  assert.match(card(html, "acme/blog"), /1 offen/);
+  assert.match(card(html, "acme/new"), /werden geladen/);
+  assert.doesNotMatch(card(html, "acme/new"), /offen|fehlgeschlagen/);
+  assert.match(html, /<td>acme\/shop<\/td>/);
+});
+
+test("Seite: alle Werte von GitHub werden HTML-escaped", () => {
+  const html = page({
+    prCards: [{
+      repo: `acme/x"><script>`, status: "ok",
+      prs: [{ number: 9, title: `<img src=x onerror=alert(1)>`, url: `https://github.com/a/b/pull/9" onclick="x`, state: "ready", checks: NO_CHECKS }],
+    }],
+  });
+  assert.doesNotMatch(withoutLogo(html), /<script>|<img/);
+  assert.match(html, /&lt;img src=x onerror=alert\(1\)&gt;/);
+  assert.match(html, /href="https:\/\/github.com\/a\/b\/pull\/9&quot; onclick=&quot;x"/);
+});
+
+test("Seite: Karten auf Englisch", () => {
+  const html = renderStatusPage({
+    jobs: [], board: null, updatedAt: NOW, stale: false, recent: [],
+    prCards: [
+      { repo: "acme/shop", status: "ok", prs: [pr(1), pr(2, "conflict"), pr(3, "draft"), pr(4, "checking")] },
+      { repo: "acme/blog", status: "ok", prs: [] },
+      { repo: "acme/err", status: "error", error: "boom" },
+      { repo: "acme/new", status: "pending" },
+    ],
+  }, { lang: "en" });
+  assert.match(card(html, "acme/shop"), /4 open/);
+  const chips = [...card(html, "acme/shop").matchAll(/<span class="chip [\w-]+">([^<]*)<\/span>/g)].map((m) => m[1]);
+  assert.deepEqual(chips, ["ready to merge", "conflict with main", "draft", "checking"]);
+  assert.match(card(html, "acme/blog"), /No backlog/);
+  assert.match(card(html, "acme/err"), /GitHub request failed/);
+  assert.match(card(html, "acme/new"), /loading/);
+  assert.match(html, /Open pull requests/);
+});
+
+const checksText = (html: string) => [...html.matchAll(/<span class="checks [\w-]+">([^<]*)<\/span>/g)].map((m) => m[1]);
+
+test("Seite: pro PR eine Checks-Zusammenfassung; ohne Checks „keine CI-Checks konfiguriert“ statt einer Zahl", () => {
+  const prs = [
+    { ...pr(1), checks: { total: 3, passed: 3, failed: 0, running: 0 } },
+    { ...pr(2), checks: { total: 3, passed: 2, failed: 1, running: 0 } },
+    { ...pr(3), checks: { total: 4, passed: 2, failed: 0, running: 2 } },
+    { ...pr(4), checks: { total: 4, passed: 1, failed: 1, running: 2 } },
+    { ...pr(5), checks: { total: 3, passed: 1, failed: 1, running: 1 } },
+    pr(6),
+  ];
+  const view = { jobs: [], board: null, updatedAt: NOW, stale: false, recent: [], prCards: [{ repo: "acme/shop", status: "ok" as const, prs }] };
+  assert.deepEqual(checksText(card(renderStatusPage(view), "acme/shop")),
+    ["3/3 grün", "2/3 grün · 1 fehlgeschlagen", "2/4 grün · 2 laufen", "1/4 grün · 1 fehlgeschlagen · 2 laufen",
+      "1/3 grün · 1 fehlgeschlagen · 1 läuft", "keine CI-Checks konfiguriert"]);
+  assert.deepEqual(checksText(card(renderStatusPage(view, { lang: "en" }), "acme/shop")),
+    ["3/3 passed", "2/3 passed · 1 failed", "2/4 passed · 2 running", "1/4 passed · 1 failed · 2 running",
+      "1/3 passed · 1 failed · 1 running", "no CI checks configured"]);
+  assert.match(card(renderStatusPage(view), "acme/shop"), /class="checks failed"/);
+});
+
+// DEV-Links (SF-7, #30): runner/dev-links.json, Objekt Repo → URL.
+
+test("DEV-Links: gültige Datei liefert die http(s)-Links, andere Einträge fallen weg", () => {
+  const links = readDevLinks(() => JSON.stringify({
+    "acme/shop": "https://dev.shop.example/",
+    "acme/blog": "http://blog.dev.example:8080/x?a=1",
+    "acme/js": "javascript:alert(1)",
+    "acme/data": "data:text/html,<script>",
+    "acme/rel": "/relative",
+    "acme/num": 42,
+    "acme/kaputt": "https://",
+  }));
+  assert.deepEqual(links, { "acme/shop": "https://dev.shop.example/", "acme/blog": "http://blog.dev.example:8080/x?a=1" });
+});
+
+test("DEV-Links: fehlende oder kaputte Datei liefert keine Links, wirft nicht", () => {
+  assert.deepEqual(readDevLinks(() => { throw Object.assign(new Error("ENOENT"), { code: "ENOENT" }); }), {});
+  assert.deepEqual(readDevLinks(() => "{ kaputt"), {});
+  assert.deepEqual(readDevLinks(() => "[\"https://x.example\"]"), {});
+  assert.deepEqual(readDevLinks(() => "null"), {});
+  assert.deepEqual(readDevLinks(() => "\"https://x.example\""), {});
+});
+
+test("DEV-Links: die Datei im Repo ist gültig", () => {
+  const links = readDevLinks(() => readFileSync(join(import.meta.dirname, "dev-links.json"), "utf8"));
+  for (const url of Object.values(links)) assert.match(url, /^https?:\/\//);
+  assert.doesNotThrow(() => JSON.parse(readFileSync(join(import.meta.dirname, "dev-links.json"), "utf8")));
+});
+
+test("Seite: Button „DEV öffnen“ nur bei Repos mit Eintrag, PR-Liste immer; Link escaped, Nicht-http(s) nie", () => {
+  const view = {
+    jobs: [], board: null, updatedAt: NOW, stale: false, recent: [],
+    prCards: [
+      { repo: "acme/shop", status: "ok" as const, prs: [pr(1)] },
+      { repo: "acme/blog", status: "ok" as const, prs: [pr(2)] },
+      { repo: "acme/err", status: "error" as const, error: "boom" },
+      { repo: "acme/js", status: "ok" as const, prs: [] },
+    ],
+    devLinks: { "acme/shop": `https://dev.example/?a=1&b="x"`, "acme/err": "https://err.dev.example/", "acme/js": "javascript:alert(1)" },
+  };
+  const html = renderStatusPage(view);
+  assert.match(card(html, "acme/shop"), /<a class="dev-link" href="https:\/\/dev.example\/\?a=1&amp;b=&quot;x&quot;"[^>]*>DEV öffnen<\/a>/);
+  assert.doesNotMatch(card(html, "acme/blog"), /dev-link|DEV öffnen/);
+  assert.match(card(html, "acme/blog"), /#2 <a href=/, "ohne Eintrag erscheint die PR-Liste wie gewohnt");
+  assert.match(card(html, "acme/err"), /dev-link/, "DEV-Link hängt nicht an GitHub");
+  assert.doesNotMatch(card(html, "acme/js"), /dev-link|javascript:/);
+  assert.match(card(renderStatusPage(view, { lang: "en" }), "acme/shop"), />Open DEV<\/a>/);
+  assert.doesNotMatch(renderStatusPage({ ...view, devLinks: undefined }), /dev-link"/);
+});
+
+test("PR-Quelle: Karten folgen den Repos aus der Config", async () => {
+  let repos = ["acme/shop"];
+  const source = createPrSource({ repos: () => repos, now: () => NOW, log: () => {}, fetch: async () => [] });
+  await source.tick();
+  repos = ["acme/blog", "acme/shop"];
+  assert.deepEqual(source.cards().map((c) => [c.repo, c.status]), [["acme/blog", "pending"], ["acme/shop", "ok"]]);
+});
+
+test("PR-Quelle: entfernte Repos werden vergessen; kommt eins zurück, wird es neu geladen statt alt angezeigt", async () => {
+  let repos = ["acme/shop", "acme/blog"];
+  const asked: string[] = [];
+  const source = createPrSource({ repos: () => repos, now: () => NOW, log: () => {}, fetch: async (repo) => { asked.push(repo); return [pr(1)]; } });
+  await source.tick();
+  repos = ["acme/blog"];
+  await source.tick();
+  assert.deepEqual(source.cards().map((c) => c.repo), ["acme/blog"]);
+  repos = ["acme/blog", "acme/shop"];
+  assert.deepEqual(source.cards().map((c) => [c.repo, c.status]), [["acme/blog", "ok"], ["acme/shop", "pending"]]);
+  await source.tick();
+  assert.deepEqual(asked, ["acme/shop", "acme/blog", "acme/shop"], "zurückgekehrtes Repo sofort neu gefragt, blog erst nach 60 s");
+});
+
+// Countdown bis zum Neuladen (SF-7, #31). Das Inline-Skript läuft hier in einer Mini-Umgebung aus Element, Takt und location.
+
+/** Führt das Inline-Skript der Seite aus. tick() lässt eine Sekunde vergehen; node zeigt den Countdown, state das Neuladen. */
+function runCountdown(html: string) {
+  const script = html.match(/<script id="refresh-countdown-script">([\s\S]*?)<\/script>/)?.[1];
+  assert.ok(script, "Inline-Skript vorhanden");
+  const el = html.match(/<p id="refresh-countdown"[^>]*>/)?.[0];
+  assert.ok(el, "Countdown-Element vorhanden");
+  const attr = (name: string) => el.match(new RegExp(` ${name}="([^"]*)"`))?.[1] ?? null;
+  const node = { textContent: "", hidden: true, getAttribute: attr };
+  let interval: (() => void) | null = null;
+  const state = { goneTo: null as string | null, reloads: 0 };
+  runInNewContext(script, {
+    document: { getElementById: (id: string) => (id === "refresh-countdown" ? node : null) },
+    setInterval: (fn: () => void) => { interval = fn; return 1; },
+    clearInterval: () => { interval = null; },
+    location: { assign: (u: string) => { state.goneTo = u; state.reloads++; }, reload: () => { state.reloads++; } },
+  });
+  return { node, state, tick: () => interval?.() };
+}
+
+const enPage = () => renderStatusPage({ jobs: [], board: null, updatedAt: NOW, stale: false, recent: [] }, { lang: "en" });
+
+test("Seite: Countdown-Element mit Text in DE und EN und 10-s-Intervall, Meta-Refresh nur als Rückfall ohne JavaScript", () => {
+  const de = page();
+  assert.match(de, new RegExp(`<p id="refresh-countdown"[^>]* data-seconds="${STATUS_REFRESH_SECONDS}"`));
+  assert.ok(de.includes(` data-text="Aktualisierung in {seconds} s"`));
+  assert.ok(enPage().includes(` data-text="Refreshing in {seconds} s"`));
+  for (const html of [de, enPage()]) {
+    assert.match(html, /<noscript><meta http-equiv="refresh" content="[^"]*"><\/noscript>/);
+    assert.equal(html.match(/http-equiv="refresh"/g)?.length, 1);
+  }
+});
+
+test("Seite: Stand-Zeile ohne Neulade-Text, ohne JavaScript steht der Hinweis in <noscript>", () => {
+  const de = page();
+  assert.match(de, /<p class="meta">Stand: [^<]*<\/p>/);
+  assert.doesNotMatch(de.replace(/<noscript>[\s\S]*?<\/noscript>/g, ""), /lädt alle/i);
+  assert.match(de, new RegExp(`<noscript><p class="meta">Lädt alle ${STATUS_REFRESH_SECONDS} s neu.</p></noscript>`));
+  assert.match(enPage(), new RegExp(`<noscript><p class="meta">Reloads every ${STATUS_REFRESH_SECONDS} s.</p></noscript>`));
+});
+
+test("Countdown: zählt jede Sekunde von 10 herunter und lädt bei 0 genau einmal neu, mit der gewählten Sprache", () => {
+  const { node, state, tick } = runCountdown(enPage());
+  assert.equal(node.hidden, false);
+  assert.equal(node.textContent, "Refreshing in 10 s");
+  tick();
+  assert.equal(node.textContent, "Refreshing in 9 s");
+  for (let i = 0; i < 8; i++) tick();
+  assert.equal(node.textContent, "Refreshing in 1 s");
+  assert.equal(state.reloads, 0);
+  tick();
+  assert.equal(state.goneTo, "?lang=en");
+  tick();
+  assert.equal(state.reloads, 1);
+});
+
+test("Countdown: ohne gewählte Sprache lädt er dieselbe URL neu, Text deutsch", () => {
+  const { node, state, tick } = runCountdown(page());
+  assert.equal(node.textContent, "Aktualisierung in 10 s");
+  for (let i = 0; i < 10; i++) tick();
+  assert.equal(state.reloads, 1);
+  assert.equal(state.goneTo, null);
 });

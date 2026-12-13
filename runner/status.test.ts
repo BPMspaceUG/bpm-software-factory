@@ -781,15 +781,16 @@ function runCountdown(html: string) {
   assert.ok(el, "Countdown-Element vorhanden");
   const attr = (name: string) => el.match(new RegExp(` ${name}="([^"]*)"`))?.[1] ?? null;
   const node = { textContent: "", hidden: true, getAttribute: attr };
+  const button = { hidden: true, click: null as (() => void) | null, addEventListener: (type: string, fn: () => void) => { if (type === "click") button.click = fn; } };
   let interval: (() => void) | null = null;
   const state = { goneTo: null as string | null, reloads: 0 };
   runInNewContext(script, {
-    document: { getElementById: (id: string) => (id === "refresh-countdown" ? node : null) },
+    document: { getElementById: (id: string) => (id === "refresh-countdown" ? node : id === "refresh-now" ? button : null) },
     setInterval: (fn: () => void) => { interval = fn; return 1; },
     clearInterval: () => { interval = null; },
     location: { assign: (u: string) => { state.goneTo = u; state.reloads++; }, reload: () => { state.reloads++; } },
   });
-  return { node, state, tick: () => interval?.() };
+  return { node, button, state, tick: () => interval?.() };
 }
 
 const enPage = () => renderStatusPage({ jobs: [], board: null, updatedAt: NOW, stale: false, recent: [] }, { lang: "en" });
@@ -853,7 +854,7 @@ test("Seite: Countdown samt <noscript>-Hinweis direkt nach dem Header, vor Board
   ];
   for (const { body, prs, updated } of cases) {
     const headerEnd = pos(body, `</header>`) + "</header>".length;
-    assert.match(body.slice(headerEnd), /^\s*<p id="refresh-countdown"/, "Countdown folgt direkt dem Header");
+    assert.match(body.slice(headerEnd), /^\s*<div class="refresh-bar">\s*<p id="refresh-countdown"/, "Countdown folgt direkt dem Header");
     const countdown = pos(body, `<p id="refresh-countdown"`);
     const hint = pos(body, `<noscript><p class="meta">`);
     const script = pos(body, `<script id="refresh-countdown-script">`);
@@ -872,6 +873,35 @@ test("Seite: Meta-Refresh und <noscript>-Hinweis nennen 30 s, DE/EN, mit und ohn
   assert.ok(page().includes(`<noscript><p class="meta">Lädt alle 30 s neu.</p></noscript>`));
   assert.ok(enPage().includes(`<noscript><p class="meta">Reloads every 30 s.</p></noscript>`));
   assert.match(page(), /<p id="refresh-countdown"[^>]* data-seconds="30"/);
+});
+
+// SF-11.2 (#44): Button „Jetzt neu laden“ direkt neben dem Countdown.
+
+test("Seite: Button „Jetzt neu laden“/„Reload now“ steht im selben Container direkt hinter dem Countdown (AK-3)", () => {
+  for (const [html, label] of [[page(), "Jetzt neu laden"], [enPage(), "Reload now"]]) {
+    assert.match(bodyOf(html), new RegExp(`<div class="refresh-bar">\\s*<p id="refresh-countdown"[^>]*>[^<]*</p>\\s*<button type="button" id="refresh-now"[^>]*>${label}</button>\\s*</div>`));
+  }
+});
+
+test("Button: ohne JavaScript verborgen, Meta-Refresh bleibt 30 s (EC-1)", () => {
+  assert.match(page(), /<button type="button" id="refresh-now"[^>]* hidden[^>]*>/);
+  assert.ok(page().includes(`<noscript><meta http-equiv="refresh" content="30"></noscript>`));
+});
+
+test("Button: mit JavaScript sichtbar, Klick lädt sofort neu mit demselben Ziel wie der Countdown (AK-3)", () => {
+  const en = runCountdown(enPage());
+  assert.equal(en.button.hidden, false);
+  en.button.click?.();
+  assert.equal(en.state.reloads, 1);
+  assert.equal(en.state.goneTo, "?lang=en");
+  const de = runCountdown(page());
+  de.button.click?.();
+  assert.equal(de.state.reloads, 1);
+  assert.equal(de.state.goneTo, null);
+});
+
+test("Seite: Countdown-Leiste umbricht auf schmalen Bildschirmen (375 px)", () => {
+  assert.match(page(), /\.refresh-bar \{[^}]*display: flex;[^}]*flex-wrap: wrap;/);
 });
 
 // SF-8 (#34): Design-Tokens aus der Spec, Werte unabhängig vom Code als Literale abgeschrieben.

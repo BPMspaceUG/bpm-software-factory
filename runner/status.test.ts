@@ -110,7 +110,7 @@ test("Seite: laufender Job mit Repo, verlinktem Issue, Phase, Modus und Laufzeit
   const html = page({ jobs: jobRows([job("acme/shop", 12, "build", "retry", "2026-12-11T11:48:00Z")], NOW) });
   assert.match(html, new RegExp(`<meta http-equiv="refresh" content="${STATUS_REFRESH_SECONDS}">`));
   assert.match(html, /<td>acme\/shop<\/td>/);
-  assert.match(html, /<a href="https:\/\/github.com\/acme\/shop\/issues\/12">#12<\/a>/);
+  assert.match(html, /<a href="https:\/\/github.com\/acme\/shop\/issues\/12"[^>]*>#12<\/a>/);
   assert.match(html, /<td>build<\/td>/);
   assert.match(html, /<td>retry<\/td>/);
   assert.match(html, /<td>12 min<\/td>/);
@@ -124,7 +124,7 @@ test("Seite: ohne laufende Jobs Hinweis statt Tabelle (EC-1)", () => {
 });
 
 test("Seite: Board-Link nur, wenn ein Board konfiguriert ist (AK-3)", () => {
-  assert.match(page({ board: "https://github.com/orgs/acme/projects/3" }), /<a href="https:\/\/github.com\/orgs\/acme\/projects\/3">/);
+  assert.match(page({ board: "https://github.com/orgs/acme/projects/3" }), /<a href="https:\/\/github.com\/orgs\/acme\/projects\/3"[^>]*>/);
   assert.doesNotMatch(page(), /projects\//);
 });
 
@@ -290,7 +290,7 @@ test("Seite: Abschnitt „Kürzlich beendet“ mit Repo, verlinktem Issue, Phase
   const html = page({ jobs: jobRows([job("acme/shop", 12)], NOW), recent });
   assert.match(html, /<h2>Kürzlich beendet<\/h2>/);
   const section = html.slice(html.indexOf("Kürzlich beendet"));
-  assert.match(section, /<a href="https:\/\/github.com\/acme\/shop\/issues\/12">#12<\/a>/);
+  assert.match(section, /<a href="https:\/\/github.com\/acme\/shop\/issues\/12"[^>]*>#12<\/a>/);
   for (const cell of ["acme/shop", "accept", "rework", "review", "1 h 30 min", "2026-12-11 11:30 UTC"]) {
     assert.ok(section.includes(`<td>${cell}</td>`), cell);
   }
@@ -598,7 +598,7 @@ test("Seite: eine Karte pro Repo mit „X offen“ (Drafts zählen mit), PRs mit
   const shop = card(html, "acme/shop");
   assert.match(shop, /acme\/shop/);
   assert.match(shop, /4 offen/);
-  assert.match(shop, /#1 <a href="https:\/\/github.com\/acme\/shop\/pull\/1">PR 1<\/a>/);
+  assert.match(shop, /#1 <a href="https:\/\/github.com\/acme\/shop\/pull\/1"[^>]*>PR 1<\/a>/);
   const chips = [...shop.matchAll(/<span class="chip [\w-]+">([^<]*)<\/span>/g)].map((m) => m[1]);
   assert.deepEqual(chips, ["bereit zu mergen", "Konflikt mit main", "Entwurf", "wird geprüft"]);
   const blog = card(html, "acme/blog");
@@ -944,4 +944,25 @@ test("Typografie: Titel in Big Shoulders, Fließtext in Public Sans, PR-Nummern/
   assert.equal(family(".checks"), mono);
   assert.equal(family(".pr-card .count"), mono);
   for (const m of css.matchAll(/font-family:\s*([^;}]+)/g)) assert.match(m[1].trim(), /, system-ui, sans-serif$/, `Fallback fehlt: ${m[1]}`);
+});
+
+test("Seite: externe Links (Issue, PR, Board, DEV) öffnen in neuem Tab, Sprachumschalter und Logo nicht (SF-10 AK-1, AK-2)", () => {
+  const html = page({
+    jobs: jobRows([job("acme/shop", 12)], NOW),
+    recent: recentRuns(metric("2026-12-11T11:30:00Z", { phase: "accept", mode: "rework", status: "review", seconds: 60 }), NOW),
+    board: "https://github.com/orgs/acme/projects/3",
+    prCards: [{ repo: "acme/shop", status: "ok", prs: [pr(1)] }],
+    devLinks: { "acme/shop": "https://dev.example/" },
+  });
+  const links = [...html.matchAll(/<a [^>]*>/g)].map((m) => m[0]);
+  const blank = ` target="_blank" rel="noopener noreferrer"`;
+  const external = links.filter((a) => !/href="\?lang=/.test(a));
+  const internal = links.filter((a) => /href="\?lang=/.test(a));
+  for (const href of ["github.com/acme/shop/issues/12", "github.com/acme/shop/pull/1", "github.com/orgs/acme/projects/3", "dev.example/"]) {
+    assert.ok(external.some((a) => a.includes(href)), `Link fehlt: ${href}`);
+  }
+  assert.equal(links.filter((a) => a.includes("issues/12")).length, 2, "Issue-Link in beiden Job-Tabellen");
+  for (const a of external) assert.ok(a.includes(blank), `ohne neuen Tab: ${a}`);
+  assert.equal(internal.length, 3, "EN, DE und Logo");
+  for (const a of internal) assert.doesNotMatch(a, /target=/, `intern im selben Tab: ${a}`);
 });

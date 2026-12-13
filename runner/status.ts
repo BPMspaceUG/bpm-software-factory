@@ -500,8 +500,11 @@ export type StatusView = {
 
 const section = (title: string, body: string) => `<section>\n<h2>${escapeHtml(title)}</h2>\n${body}\n</section>`;
 
+/** Links nach außen (GitHub, DEV) öffnen in neuem Tab, damit die Statusseite offen bleibt (SF-10). */
+const NEW_TAB = ` target="_blank" rel="noopener noreferrer"`;
+
 const issueCell = (r: { issue: string; issueUrl: string | null }) =>
-  r.issueUrl ? `<a href="${escapeHtml(r.issueUrl)}">#${escapeHtml(r.issue)}</a>` : `#${escapeHtml(r.issue)}`;
+  r.issueUrl ? `<a href="${escapeHtml(r.issueUrl)}"${NEW_TAB}>#${escapeHtml(r.issue)}</a>` : `#${escapeHtml(r.issue)}`;
 
 
 const table = (lang: Lang, cols: TextKey[], rows: string[]) =>
@@ -544,7 +547,7 @@ function checksBadge(lang: Lang, c: ChecksSummary): string {
 function prCard(lang: Lang, c: RepoPrCard, devLinks: Record<string, string>): string {
   const open = c.status === "ok" ? `<span class="count">${escapeHtml(t(lang, "prs.open", { count: c.prs.length }))}</span>` : "";
   const dev = Object.hasOwn(devLinks, c.repo) && isHttpUrl(devLinks[c.repo])
-    ? `<a class="dev-link" href="${escapeHtml(devLinks[c.repo])}" target="_blank" rel="noopener noreferrer">${escapeHtml(t(lang, "dev.open"))}</a>` : "";
+    ? `<a class="dev-link" href="${escapeHtml(devLinks[c.repo])}"${NEW_TAB}>${escapeHtml(t(lang, "dev.open"))}</a>` : "";
   const head = `<header><h3>${escapeHtml(c.repo)}</h3>${open}${dev}</header>`;
   let body: string;
   if (c.status === "pending") body = `<p class="empty">${escapeHtml(t(lang, "prs.pending"))}</p>`;
@@ -553,7 +556,7 @@ function prCard(lang: Lang, c: RepoPrCard, devLinks: Record<string, string>): st
   } else if (!c.prs.length) body = `<p class="calm">${escapeHtml(t(lang, "prs.none"))}</p>`;
   else {
     body = `<ul>\n${c.prs.map((p) =>
-      `<li>#${escapeHtml(p.number)} <a href="${escapeHtml(p.url)}">${escapeHtml(p.title)}</a> `
+      `<li>#${escapeHtml(p.number)} <a href="${escapeHtml(p.url)}"${NEW_TAB}>${escapeHtml(p.title)}</a> `
         + `<span class="chip ${p.state}">${escapeHtml(t(lang, CHIP_TEXT[p.state]))}</span> ${checksBadge(lang, p.checks)}</li>`).join("\n")}\n</ul>`;
   }
   return `<article class="pr-card ${c.status}" data-repo="${escapeHtml(c.repo)}">${head}\n${body}\n</article>`;
@@ -645,7 +648,7 @@ export function renderStatusPage(view: StatusView, opts: PageOptions = {}): stri
   const lang = opts.lang ?? DEFAULT_LANG;
   const updated = view.updatedAt === null ? t(lang, "meta.never") : utc(view.updatedAt, true);
   const notice = view.stale ? `<p class="stale">${escapeHtml(t(lang, "stale.notice"))}</p>` : "";
-  const board = view.board ? `<p><a href="${escapeHtml(view.board)}">${escapeHtml(t(lang, "board.link"))}</a></p>` : "";
+  const board = view.board ? `<p><a href="${escapeHtml(view.board)}"${NEW_TAB}>${escapeHtml(t(lang, "board.link"))}</a></p>` : "";
   const refresh = opts.lang ? `${STATUS_REFRESH_SECONDS}; url=?lang=${opts.lang}` : String(STATUS_REFRESH_SECONDS);
   return `<!doctype html>
 <html lang="${lang}">

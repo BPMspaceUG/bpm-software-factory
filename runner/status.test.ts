@@ -5,7 +5,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import {
-  boardUrl, createJobSource, langFromUrl, parseLang, readBuildInfo, t, TRANSLATIONS, createOwnerType, DEFAULT_STATUS_PORT, inspectFactoryContainers, jobRows, readTail, RECENT_MAX_ROWS, recentRuns, renderStatusPage, STATUS_REFRESH_SECONDS, startStatusServer, statusPort,
+  boardUrl, createJobSource, createPrSource, fetchOpenPrs, langFromUrl, parseLang, readBuildInfo, t, TRANSLATIONS, createOwnerType, DEFAULT_STATUS_PORT, inspectFactoryContainers, jobRows, readTail, RECENT_MAX_ROWS, recentRuns, renderStatusPage, STATUS_REFRESH_SECONDS, startStatusServer, statusPort,
 } from "./status.ts";
 import type { AddressInfo } from "node:net";
 import { once } from "node:events";
@@ -449,4 +449,183 @@ test("Footer: Copyright, Version, Commit, Commit-Datum und Build-Datum, alle Wer
   assert.match(footer, /Commit <code>a&quot;b<\/code> vom 2026-12-12 07:15 UTC/);
   assert.match(footer, /Gestartet 2026-12-11 12:00 UTC/);
   assert.doesNotMatch(withoutLogo(html), /<script>/);
+});
+
+// --- PR-Dashboard (SF-7, #29) ---
+
+const rawPr = (number: number, extra: Record<string, unknown> = {}) =>
+  ({ number, title: `PR ${number}`, url: `https://github.com/acme/shop/pull/${number}`, isDraft: false, mergeable: "MERGEABLE", ...extra });
+
+test("PR-Liste: gh pr list liefert Nummer, Titel, Link und genau einen Chip; Draft ist immer Entwurf", async () => {
+  const calls: string[][] = [];
+  const prs = await fetchOpenPrs(async (args) => {
+    calls.push(args);
+    return JSON.stringify([
+      rawPr(1),
+      rawPr(2, { mergeable: "CONFLICTING" }),
+      rawPr(3, { mergeable: "UNKNOWN" }),
+      rawPr(4, { isDraft: true, mergeable: "MERGEABLE" }),
+      rawPr(5, { isDraft: true, mergeable: "CONFLICTING" }),
+    ]);
+  }, "acme/shop");
+  assert.deepEqual(prs.map((p) => [p.number, p.state]), [[1, "ready"], [2, "conflict"], [3, "checking"], [4, "draft"], [5, "draft"]]);
+  assert.deepEqual(prs[0], { number: 1, title: "PR 1", url: "https://github.com/acme/shop/pull/1", state: "ready" });
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0].slice(0, 4), ["pr", "list", "--repo", "acme/shop"]);
+  assert.ok(calls[0].includes("--json"));
+  assert.ok(calls[0].includes("open"));
+});
+
+test("PR-Liste: kaputte Antwort von GitHub ist ein Fehler", async () => {
+  await assert.rejects(fetchOpenPrs(async () => "kein json", "acme/shop"));
+  await assert.rejects(fetchOpenPrs(async () => JSON.stringify({ message: "API rate limit exceeded" }), "acme/shop"));
+});
+
+const pr = (number: number, state: "ready" | "conflict" | "draft" | "checking" = "ready", title = `PR ${number}`) =>
+  ({ number, title, url: `https://github.com/acme/shop/pull/${number}`, state });
+
+test("PR-Quelle: GitHub höchstens alle 60 s pro Repo, egal wie oft getickt oder gelesen wird", async () => {
+  let now = NOW;
+  const asked: string[] = [];
+  const source = createPrSource({
+    repos: () => ["acme/shop", "acme/blog"], now: () => now, log: () => {},
+    fetch: async (repo) => { asked.push(repo); return [pr(1)]; },
+  });
+  assert.deepEqual(source.cards().map((c) => [c.repo, c.status]), [["acme/shop", "pending"], ["acme/blog", "pending"]]);
+  assert.deepEqual(asked, [], "Lesen fragt GitHub nie");
+
+  await source.tick();
+  assert.deepEqual(asked, ["acme/shop", "acme/blog"]);
+  for (let i = 0; i < 5; i++) { now += 10_000; await source.tick(); source.cards(); }
+  assert.deepEqual(asked, ["acme/shop", "acme/blog"], "innerhalb von 60 s keine weitere Abfrage");
+  now += 10_000;
+  await source.tick();
+  assert.deepEqual(asked, ["acme/shop", "acme/blog", "acme/shop", "acme/blog"]);
+  assert.deepEqual(source.cards()[0], { repo: "acme/shop", status: "ok", prs: [pr(1)] });
+});
+
+test("PR-Quelle: laufende Abfrage wird nicht verdoppelt", async () => {
+  let release!: () => void;
+  let count = 0;
+  const source = createPrSource({
+    repos: () => ["acme/shop"], now: () => NOW, log: () => {},
+    fetch: () => { count++; return new Promise((r) => { release = () => r([]); }); },
+  });
+  const first = source.tick();
+  void source.tick();
+  release();
+  await first;
+  assert.equal(count, 1);
+});
+
+test("PR-Quelle: Fehler und Zeitlimit treffen nur die Karte dieses Repos, nächster Zyklus versucht erneut", async () => {
+  let now = NOW;
+  let failShop = true;
+  const logs: string[] = [];
+  const source = createPrSource({
+    repos: () => ["acme/shop", "acme/blog", "acme/slow"], now: () => now, timeoutMs: 20, log: (e) => logs.push(e),
+    fetch: async (repo) => {
+      if (repo === "acme/slow") return new Promise(() => {});
+      if (repo === "acme/shop" && failShop) throw new Error("gh: API rate limit exceeded");
+      return [pr(7)];
+    },
+  });
+  await source.tick();
+  const [shop, blog, slow] = source.cards();
+  assert.equal(shop.status, "error");
+  assert.match((shop as any).error, /rate limit/);
+  assert.deepEqual(blog, { repo: "acme/blog", status: "ok", prs: [pr(7)] });
+  assert.equal(slow.status, "error");
+  assert.ok(logs.includes("status:prs-error"));
+
+  failShop = false;
+  now += 30_000;
+  await source.tick();
+  assert.equal(source.cards()[0].status, "error", "vor Ablauf von 60 s kein neuer Versuch");
+  now += 30_000;
+  await source.tick();
+  assert.deepEqual(source.cards()[0], { repo: "acme/shop", status: "ok", prs: [pr(7)] });
+});
+
+/** Die Karte eines Repos aus der Seite (von <article data-repo="…"> bis </article>). */
+const card = (html: string, repo: string) => html.match(new RegExp(`<article class="pr-card[^"]*" data-repo="${repo}">[\\s\\S]*?</article>`))?.[0] ?? "";
+
+test("Seite: eine Karte pro Repo mit „X offen“ (Drafts zählen mit), PRs mit Nummer, Link und genau einem Chip", () => {
+  const html = page({
+    jobs: jobRows([job("acme/shop", 12)], NOW),
+    prCards: [
+      { repo: "acme/shop", status: "ok", prs: [pr(1), pr(2, "conflict"), pr(3, "draft"), pr(4, "checking")] },
+      { repo: "acme/blog", status: "ok", prs: [] },
+    ],
+  });
+  assert.equal(html.match(/<article class="pr-card/g)?.length, 2);
+  const shop = card(html, "acme/shop");
+  assert.match(shop, /acme\/shop/);
+  assert.match(shop, /4 offen/);
+  assert.match(shop, /#1 <a href="https:\/\/github.com\/acme\/shop\/pull\/1">PR 1<\/a>/);
+  const chips = [...shop.matchAll(/<span class="chip [\w-]+">([^<]*)<\/span>/g)].map((m) => m[1]);
+  assert.deepEqual(chips, ["bereit zu mergen", "Konflikt mit main", "Entwurf", "wird geprüft"]);
+  const blog = card(html, "acme/blog");
+  assert.match(blog, /0 offen/);
+  assert.match(blog, /Kein Rückstand/);
+  assert.doesNotMatch(blog, /<li/);
+  assert.match(html, /<td>acme\/shop<\/td>/, "Job-Tabelle bleibt");
+  assert.ok(html.indexOf("Kürzlich beendet") < html.indexOf(`<article class="pr-card`), "Karten unter den Job-Tabellen");
+});
+
+test("Seite: Fehler betrifft nur die Karte des Repos, Fehlertext escaped; noch nicht geladen ist kein Fehler", () => {
+  const html = page({
+    jobs: jobRows([job("acme/shop", 12)], NOW),
+    prCards: [
+      { repo: "acme/shop", status: "error", error: `<script>x</script> rate limit` },
+      { repo: "acme/blog", status: "ok", prs: [pr(5)] },
+      { repo: "acme/new", status: "pending" },
+    ],
+  });
+  assert.match(card(html, "acme/shop"), /GitHub nicht erreichbar/);
+  assert.match(card(html, "acme/shop"), /&lt;script&gt;x&lt;\/script&gt; rate limit/);
+  assert.doesNotMatch(card(html, "acme/blog"), /nicht erreichbar/);
+  assert.match(card(html, "acme/blog"), /1 offen/);
+  assert.match(card(html, "acme/new"), /werden geladen/);
+  assert.doesNotMatch(card(html, "acme/new"), /offen|nicht erreichbar/);
+  assert.match(html, /<td>acme\/shop<\/td>/);
+});
+
+test("Seite: alle Werte von GitHub werden HTML-escaped", () => {
+  const html = page({
+    prCards: [{
+      repo: `acme/x"><script>`, status: "ok",
+      prs: [{ number: 9, title: `<img src=x onerror=alert(1)>`, url: `https://github.com/a/b/pull/9" onclick="x`, state: "ready" }],
+    }],
+  });
+  assert.doesNotMatch(withoutLogo(html), /<script>|<img/);
+  assert.match(html, /&lt;img src=x onerror=alert\(1\)&gt;/);
+  assert.match(html, /href="https:\/\/github.com\/a\/b\/pull\/9&quot; onclick=&quot;x"/);
+});
+
+test("Seite: Karten auf Englisch", () => {
+  const html = renderStatusPage({
+    jobs: [], board: null, updatedAt: NOW, stale: false, recent: [],
+    prCards: [
+      { repo: "acme/shop", status: "ok", prs: [pr(1), pr(2, "conflict"), pr(3, "draft"), pr(4, "checking")] },
+      { repo: "acme/blog", status: "ok", prs: [] },
+      { repo: "acme/err", status: "error", error: "boom" },
+      { repo: "acme/new", status: "pending" },
+    ],
+  }, { lang: "en" });
+  assert.match(card(html, "acme/shop"), /4 open/);
+  const chips = [...card(html, "acme/shop").matchAll(/<span class="chip [\w-]+">([^<]*)<\/span>/g)].map((m) => m[1]);
+  assert.deepEqual(chips, ["ready to merge", "conflict with main", "draft", "checking"]);
+  assert.match(card(html, "acme/blog"), /No backlog/);
+  assert.match(card(html, "acme/err"), /GitHub not reachable/);
+  assert.match(card(html, "acme/new"), /loading/);
+  assert.match(html, /Open pull requests/);
+});
+
+test("PR-Quelle: Karten folgen den Repos aus der Config", async () => {
+  let repos = ["acme/shop"];
+  const source = createPrSource({ repos: () => repos, now: () => NOW, log: () => {}, fetch: async () => [] });
+  await source.tick();
+  repos = ["acme/blog", "acme/shop"];
+  assert.deepEqual(source.cards().map((c) => [c.repo, c.status]), [["acme/blog", "pending"], ["acme/shop", "ok"]]);
 });

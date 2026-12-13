@@ -47,6 +47,15 @@ const DE = {
   "footer.from": "vom",
   "footer.built": "Gestartet",
   "build.unknown": "unbekannt",
+  "prs.title": "Offene Pull Requests",
+  "prs.open": "{count} offen",
+  "prs.none": "Kein Rückstand – keine offenen PRs.",
+  "prs.error": "GitHub nicht erreichbar, nächster Versuch in Kürze.",
+  "prs.pending": "PRs werden geladen …",
+  "chip.ready": "bereit zu mergen",
+  "chip.conflict": "Konflikt mit main",
+  "chip.draft": "Entwurf",
+  "chip.checking": "wird geprüft",
 } as const;
 
 export type TextKey = keyof typeof DE;
@@ -80,6 +89,15 @@ export const TRANSLATIONS: Record<Lang, Record<TextKey, string>> = {
     "footer.from": "from",
     "footer.built": "Started",
     "build.unknown": "unknown",
+    "prs.title": "Open pull requests",
+    "prs.open": "{count} open",
+    "prs.none": "No backlog – no open PRs.",
+    "prs.error": "GitHub not reachable, retrying shortly.",
+    "prs.pending": "PRs are loading …",
+    "chip.ready": "ready to merge",
+    "chip.conflict": "conflict with main",
+    "chip.draft": "draft",
+    "chip.checking": "checking",
   },
 };
 
@@ -292,6 +310,102 @@ export function createJobSource(opts: { inspect: () => Promise<InspectedContaine
   };
 }
 
+// --- PR-Dashboard (SF-7, #29) ---
+// Pro Repo aus `repos` eine Karte mit den offenen PRs. GitHub wird über `gh` im Runner-Prozess gefragt, getrennt von
+// den Seitenaufrufen getaktet (createPrSource); die Seite rendert immer nur den zuletzt geholten Stand.
+
+/** Merge-Status-Chip eines offenen PRs: bereit zu mergen / Konflikt mit main / Entwurf / wird geprüft. */
+export type PrMergeState = "ready" | "conflict" | "draft" | "checking";
+
+/** Ein offener PR, wie die Karte ihn zeigt. Alle Werte sind noch nicht escaped. */
+export type OpenPr = { number: number; title: string; url: string; state: PrMergeState };
+
+/** Felder für `gh pr list --json`. Neue Angaben pro PR (etwa Checks, #30) hier ergänzen und in fetchOpenPrs abbilden. */
+export const PR_LIST_FIELDS = ["number", "title", "url", "isDraft", "mergeable"];
+/** Höchstens so viele offene PRs pro Repo werden geholt. */
+export const PR_LIST_LIMIT = 100;
+
+/** Chip aus den Rohwerten von GitHub. Ein Draft ist immer „Entwurf“; solange GitHub die Mergebarkeit noch berechnet
+ *  (UNKNOWN) oder ein unbekannter Wert kommt, „wird geprüft“. */
+export function prMergeState(pr: { isDraft?: unknown; mergeable?: unknown }): PrMergeState {
+  if (pr.isDraft === true) return "draft";
+  if (pr.mergeable === "MERGEABLE") return "ready";
+  if (pr.mergeable === "CONFLICTING") return "conflict";
+  return "checking";
+}
+
+/** Offene PRs (inkl. Drafts) eines Repos über `gh pr list`. `gh(args)` liefert stdout oder wirft (Fehler, Rate-Limit,
+ *  Zeitlimit). Eine Antwort, die keine Liste ist, ist ebenfalls ein Fehler. */
+export async function fetchOpenPrs(gh: (args: string[]) => Promise<string>, repo: string): Promise<OpenPr[]> {
+  const out = await gh(["pr", "list", "--repo", repo, "--state", "open", "--limit", String(PR_LIST_LIMIT), "--json", PR_LIST_FIELDS.join(",")]);
+  const list = JSON.parse(out);
+  if (!Array.isArray(list)) throw new Error("unerwartete Antwort von GitHub");
+  return list.map((p: any) => ({
+    number: Number(p?.number), title: String(p?.title ?? ""), url: String(p?.url ?? ""), state: prMergeState(p ?? {}),
+  }));
+}
+
+/** Karte eines Repos: noch nie abgefragt, zuletzt erfolgreich oder zuletzt fehlgeschlagen. */
+export type RepoPrCard =
+  | { repo: string; status: "pending" }
+  | { repo: string; status: "ok"; prs: OpenPr[] }
+  | { repo: string; status: "error"; error: string };
+
+/** Mindestabstand zwischen zwei GitHub-Abfragen pro Repo. */
+export const PR_FETCH_INTERVAL_MS = 60_000;
+/** Zeitlimit einer GitHub-Abfrage für die PR-Karten. */
+export const PR_FETCH_TIMEOUT_MS = 30_000;
+
+/** Hält den zuletzt geholten PR-Stand pro Repo. tick() fragt jedes Repo aus repos(), dessen letzter Versuch mindestens
+ *  intervalMs zurückliegt und das gerade nicht abgefragt wird (Fehler zählen als Versuch, nächster Versuch im nächsten
+ *  Zyklus). cards() liest nur den Stand, fragt nie GitHub und wirft nie. Fehler und Zeitlimit betreffen nur das eine Repo. */
+export function createPrSource(opts: {
+  repos: () => string[]; fetch: (repo: string) => Promise<OpenPr[]>; log: Log;
+  now?: () => number; intervalMs?: number; timeoutMs?: number;
+}) {
+  const now = opts.now ?? Date.now;
+  const interval = opts.intervalMs ?? PR_FETCH_INTERVAL_MS;
+  const state = new Map<string, { card: RepoPrCard; attemptAt: number | null; busy: boolean }>();
+  const entry = (repo: string) => {
+    let e = state.get(repo);
+    if (!e) state.set(repo, e = { card: { repo, status: "pending" }, attemptAt: null, busy: false });
+    return e;
+  };
+
+  async function refresh(repo: string) {
+    const e = entry(repo);
+    e.busy = true;
+    e.attemptAt = now();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const prs = await Promise.race([
+        opts.fetch(repo),
+        new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("Zeitlimit")), opts.timeoutMs ?? PR_FETCH_TIMEOUT_MS); }),
+      ]);
+      e.card = { repo, status: "ok", prs };
+    } catch (err) {
+      const error = String(err instanceof Error ? err.message : err).slice(0, 300);
+      if (e.card.status !== "error" || e.card.error !== error) opts.log("status:prs-error", { repo, error });
+      e.card = { repo, status: "error", error };
+    } finally {
+      clearTimeout(timer);
+      e.busy = false;
+    }
+  }
+
+  return {
+    async tick(): Promise<void> {
+      const t = now();
+      const due = opts.repos().filter((repo) => {
+        const e = entry(repo);
+        return !e.busy && (e.attemptAt === null || t - e.attemptAt >= interval);
+      });
+      await Promise.all(due.map(refresh));
+    },
+    cards: (): RepoPrCard[] => opts.repos().map((repo) => state.get(repo)?.card ?? { repo, status: "pending" }),
+  };
+}
+
 /** Escaped Text für HTML-Inhalt und Attributwerte. */
 export const escapeHtml = (s: unknown) => String(s)
   .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
@@ -306,6 +420,8 @@ export type StatusView = {
   stale: boolean;
   /** Beendete Läufe der letzten 24 h aus metrics.jsonl, neueste zuerst (SF-1.2) */
   recent: RunRow[];
+  /** Eine Karte pro Repo aus `repos` mit den offenen PRs, aus createPrSource().cards() (SF-7, #29). Ohne Angabe kein Abschnitt. */
+  prCards?: RepoPrCard[];
 };
 
 const section = (title: string, body: string) => `<section>\n<h2>${escapeHtml(title)}</h2>\n${body}\n</section>`;
@@ -334,6 +450,31 @@ function recentSection(lang: Lang, runs: RunRow[]): string {
     `<tr><td>${escapeHtml(r.repo)}</td><td>${issueCell(r)}</td><td>${escapeHtml(r.phase)}</td><td>${escapeHtml(r.mode)}</td>`
       + `<td>${escapeHtml(r.status)}</td><td>${escapeHtml(runtimeText(lang, r.duration))}</td><td>${escapeHtml(r.endedAt)}</td></tr>`);
   return section(title, table(lang, ["col.repo", "col.issue", "col.phase", "col.mode", "col.result", "col.duration", "col.ended"], rows));
+}
+
+const CHIP_TEXT: Record<PrMergeState, TextKey> = {
+  ready: "chip.ready", conflict: "chip.conflict", draft: "chip.draft", checking: "chip.checking",
+};
+
+function prCard(lang: Lang, c: RepoPrCard): string {
+  const open = c.status === "ok" ? `<span class="count">${escapeHtml(t(lang, "prs.open", { count: c.prs.length }))}</span>` : "";
+  const head = `<header><h3>${escapeHtml(c.repo)}</h3>${open}</header>`;
+  let body: string;
+  if (c.status === "pending") body = `<p class="empty">${escapeHtml(t(lang, "prs.pending"))}</p>`;
+  else if (c.status === "error") {
+    body = `<p class="pr-error">${escapeHtml(t(lang, "prs.error"))}</p><p class="pr-error-detail"><code>${escapeHtml(c.error)}</code></p>`;
+  } else if (!c.prs.length) body = `<p class="calm">${escapeHtml(t(lang, "prs.none"))}</p>`;
+  else {
+    body = `<ul>\n${c.prs.map((p) =>
+      `<li>#${escapeHtml(p.number)} <a href="${escapeHtml(p.url)}">${escapeHtml(p.title)}</a> `
+        + `<span class="chip ${p.state}">${escapeHtml(t(lang, CHIP_TEXT[p.state]))}</span></li>`).join("\n")}\n</ul>`;
+  }
+  return `<article class="pr-card ${c.status}" data-repo="${escapeHtml(c.repo)}">${head}\n${body}\n</article>`;
+}
+
+function prSection(lang: Lang, cards: RepoPrCard[] | undefined): string {
+  if (!cards) return "";
+  return section(t(lang, "prs.title"), `<div class="pr-cards">\n${cards.map((c) => prCard(lang, c)).join("\n")}\n</div>`);
 }
 
 /** Logo von bpmspace.com, wie im Taildash-Vertrag (bpm-taildash src/Layout.php). */
@@ -423,6 +564,23 @@ table { border-collapse: collapse; }
 th, td { text-align: left; padding: .3rem .8rem; border-bottom: 1px solid var(--line); }
 .stale { color: #8a6d00; font-size: .9rem; }
 .meta, .empty { color: var(--muted); font-size: .9rem; }
+.pr-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 22rem), 1fr)); gap: 1rem; }
+.pr-card { border: 1px solid var(--line); border-radius: var(--radius); padding: .75rem 1rem; background: #fff; min-width: 0; }
+.pr-card.error { border-color: #d9a3a3; background: #fdf4f4; }
+.pr-card header { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: .5rem; }
+.pr-card h3 { margin: 0; font-size: 1rem; overflow-wrap: anywhere; }
+.pr-card .count { color: var(--muted); font-size: .85rem; white-space: nowrap; }
+.pr-card ul { list-style: none; margin: .5rem 0 0; padding: 0; }
+.pr-card li { padding: .3rem 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+.pr-card li:first-child { border-top: 0; }
+.calm { color: #2e6b3a; font-size: .9rem; }
+.pr-error { color: #a12d2d; font-size: .9rem; margin-bottom: .25rem; }
+.pr-error-detail { margin-top: 0; font-size: .8rem; color: var(--muted); overflow-wrap: anywhere; }
+.chip { display: inline-block; padding: .05rem .5rem; border-radius: 999px; font-size: .75rem; font-weight: 600; white-space: nowrap; }
+.chip.ready { background: #e3f4e6; color: #1f6a30; }
+.chip.conflict { background: #fbe4e4; color: #a12d2d; }
+.chip.draft { background: #eceef1; color: #555; }
+.chip.checking { background: #fff4d6; color: #8a6d00; }
 </style>
 </head>
 <body>
@@ -431,6 +589,7 @@ ${board}
 ${notice}
 ${jobsSection(lang, view.jobs)}
 ${recentSection(lang, view.recent)}
+${prSection(lang, view.prCards)}
 <p class="meta">${escapeHtml(t(lang, "meta.updated", { at: updated, seconds: STATUS_REFRESH_SECONDS }))}</p>
 ${siteFooter(lang, opts.build)}
 </body>

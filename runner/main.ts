@@ -11,7 +11,7 @@ import { execFileSync } from "node:child_process";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  boardUrl, createJobSource, createOwnerType, inspectFactoryContainers, METRICS_TAIL_BYTES, readBuildInfo, readTail, recentRuns, renderStatusPage, startStatusServer, STATUS_DOCKER_TIMEOUT_MS, statusPort,
+  boardUrl, createJobSource, createOwnerType, createPrSource, fetchOpenPrs, inspectFactoryContainers, PR_FETCH_TIMEOUT_MS, METRICS_TAIL_BYTES, readBuildInfo, readTail, recentRuns, renderStatusPage, startStatusServer, STATUS_DOCKER_TIMEOUT_MS, statusPort,
 } from "./status.ts";
 import { createSidecar } from "./sidecar.ts";
 
@@ -923,11 +923,21 @@ async function main() {
     const build = readBuildInfo((args) => execFileSync("git", args, {
       cwd: dirname(fileURLToPath(import.meta.url)), encoding: "utf8", timeout: 5_000, stdio: ["ignore", "pipe", "ignore"],
     }), Date.now());
+    // PR-Karten (SF-7, #29): eigener Takt, unabhängig von Seitenaufrufen und Hauptschleife. Der Timer schaut alle 10 s,
+    // createPrSource fragt GitHub pro Repo trotzdem höchstens alle 60 s. Die Seite liest nur den zuletzt geholten Stand.
+    const prs = createPrSource({
+      repos: () => cfg.repos, log,
+      fetch: (repo) => fetchOpenPrs((args) => run(["gh", ...args], { timeoutMs: PR_FETCH_TIMEOUT_MS }), repo),
+    });
+    const tickPrs = () => { prs.tick().catch((e) => log("status:prs-error", { error: String(e) })); };
+    tickPrs();
+    setInterval(tickPrs, 10_000);
     startStatusServer({
       port: statusPort(cfg), log,
       render: async (lang) => renderStatusPage({
         ...(await jobs()), board: boardUrl(cfg.project, ownerType?.current(cfg.project?.owner)),
         recent: recentRuns(readTail(join(cfg.dataDir, "metrics.jsonl"), METRICS_TAIL_BYTES), Date.now()),
+        prCards: prs.cards(),
       }, { lang, build }),
     });
   }

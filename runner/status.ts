@@ -5,8 +5,8 @@
 import { closeSync, fstatSync, openSync, readSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 
-/** Neuladen der Seite (Meta-Refresh), höchstens 15 s (AK-2). */
-export const STATUS_REFRESH_SECONDS = 10;
+/** Neuladen der Seite (Countdown und Meta-Refresh), 30 s (SF-11 löst die 15-s-Grenze aus SF-1 AK-2 ab). */
+export const STATUS_REFRESH_SECONDS = 30;
 /** Standard-Port des Statusservers. Vorschauen liegen auf 4000+Slot, Apps intern auf 5000+Slot, Caddy-Admin auf 2019. */
 export const DEFAULT_STATUS_PORT = 3900;
 /** Wie lange ein Docker-Aufruf für die Statusseite dauern darf, bevor der letzte Stand angezeigt wird. */
@@ -613,7 +613,7 @@ function siteFooter(lang: Lang, build: BuildInfo | undefined): string {
     + `</footer>`;
 }
 
-/** Sichtbarer Countdown bis zum Neuladen (#31). Ohne JavaScript bleibt er verborgen, dann steht dort ein <noscript>-Hinweis
+/** Sichtbarer Countdown bis zum Neuladen (#31), direkt unter dem Header (SF-11). Ohne JavaScript bleibt er verborgen, dann steht dort ein <noscript>-Hinweis
  *  und der Meta-Refresh in <noscript> lädt neu; mit JavaScript ist der Meta-Refresh wirkungslos, also lädt nur das Skript neu (kein doppeltes Neuladen).
  *  Ziel wie beim Meta-Refresh: mit gewählter Sprache `?lang=…`, sonst dieselbe URL. Die Seite hat keine CSP, Inline-Skript läuft. */
 function refreshCountdown(lang: Lang, chosen: Lang | undefined): string {
@@ -718,13 +718,13 @@ th, td { text-align: left; padding: .3rem .8rem; border-bottom: 1px solid var(--
 </head>
 <body>
 ${siteHeader(lang)}
+${refreshCountdown(lang, opts.lang)}
 ${board}
 ${notice}
 ${prSection(lang, view.prCards, view.devLinks)}
 ${jobsSection(lang, view.jobs)}
 ${recentSection(lang, view.recent)}
 <p class="meta">${escapeHtml(t(lang, "meta.updated", { at: updated }))}</p>
-${refreshCountdown(lang, opts.lang)}
 ${siteFooter(lang, opts.build)}
 </body>
 </html>

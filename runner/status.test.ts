@@ -90,8 +90,8 @@ test("Board-Besitzer: Organisation ergibt /orgs/-Link, gleichzeitige Aufrufe fra
   assert.deepEqual(asked, ["BPMspaceUG", "alex"]);
 });
 
-test("Auto-Refresh höchstens alle 15 Sekunden (AK-2)", () => {
-  assert.ok(STATUS_REFRESH_SECONDS > 0 && STATUS_REFRESH_SECONDS <= 15);
+test("Auto-Refresh alle 30 Sekunden (SF-11 löst die alte 15-s-Grenze aus SF-1 AK-2 ab)", () => {
+  assert.equal(STATUS_REFRESH_SECONDS, 30);
 });
 
 test("Status-Port: Standard außerhalb der Vorschau-Ports, Config-Wert gewinnt", () => {
@@ -623,7 +623,7 @@ test("Seite: „Offene Pull Requests“ steht zwischen Kopfbereich und Job-Tabel
       at('class="site-header"'), at("projects/3"), at('class="stale"'),
       at("<h2>Offene Pull Requests</h2>"),
       at("<h2>Laufende Jobs</h2>"), at("<h2>Kürzlich beendet</h2>"),
-      at('class="meta"'), at('class="site-footer"'),
+      at('<p class="meta">Stand:'), at('class="site-footer"'),
     ];
     assert.deepEqual([...order].sort((a, b) => a - b), order);
   }
@@ -794,7 +794,7 @@ function runCountdown(html: string) {
 
 const enPage = () => renderStatusPage({ jobs: [], board: null, updatedAt: NOW, stale: false, recent: [] }, { lang: "en" });
 
-test("Seite: Countdown-Element mit Text in DE und EN und 10-s-Intervall, Meta-Refresh nur als Rückfall ohne JavaScript", () => {
+test("Seite: Countdown-Element mit Text in DE und EN und 30-s-Intervall, Meta-Refresh nur als Rückfall ohne JavaScript", () => {
   const de = page();
   assert.match(de, new RegExp(`<p id="refresh-countdown"[^>]* data-seconds="${STATUS_REFRESH_SECONDS}"`));
   assert.ok(de.includes(` data-text="Aktualisierung in {seconds} s"`));
@@ -813,13 +813,13 @@ test("Seite: Stand-Zeile ohne Neulade-Text, ohne JavaScript steht der Hinweis in
   assert.match(enPage(), new RegExp(`<noscript><p class="meta">Reloads every ${STATUS_REFRESH_SECONDS} s.</p></noscript>`));
 });
 
-test("Countdown: zählt jede Sekunde von 10 herunter und lädt bei 0 genau einmal neu, mit der gewählten Sprache", () => {
+test("Countdown: zählt jede Sekunde von 30 herunter und lädt bei 0 genau einmal neu, mit der gewählten Sprache", () => {
   const { node, state, tick } = runCountdown(enPage());
   assert.equal(node.hidden, false);
-  assert.equal(node.textContent, "Refreshing in 10 s");
+  assert.equal(node.textContent, "Refreshing in 30 s");
   tick();
-  assert.equal(node.textContent, "Refreshing in 9 s");
-  for (let i = 0; i < 8; i++) tick();
+  assert.equal(node.textContent, "Refreshing in 29 s");
+  for (let i = 0; i < 28; i++) tick();
   assert.equal(node.textContent, "Refreshing in 1 s");
   assert.equal(state.reloads, 0);
   tick();
@@ -830,10 +830,48 @@ test("Countdown: zählt jede Sekunde von 10 herunter und lädt bei 0 genau einma
 
 test("Countdown: ohne gewählte Sprache lädt er dieselbe URL neu, Text deutsch", () => {
   const { node, state, tick } = runCountdown(page());
-  assert.equal(node.textContent, "Aktualisierung in 10 s");
-  for (let i = 0; i < 10; i++) tick();
+  assert.equal(node.textContent, "Aktualisierung in 30 s");
+  for (let i = 0; i < 30; i++) tick();
   assert.equal(state.reloads, 1);
   assert.equal(state.goneTo, null);
+});
+
+// SF-11.1 (#43): Countdown direkt unter dem Header, Intervall 30 s, „Stand“ bleibt unten.
+
+/** Body ohne <style>/<head>, damit Positionen nur im sichtbaren Teil gemessen werden. */
+const bodyOf = (html: string) => html.slice(html.indexOf("<body>"));
+const pos = (body: string, needle: string) => {
+  const i = body.indexOf(needle);
+  assert.ok(i >= 0, `${needle} vorhanden`);
+  return i;
+};
+
+test("Seite: Countdown samt <noscript>-Hinweis direkt nach dem Header, vor Board-Link, Stale-Hinweis und Offenen PRs (AK-1)", () => {
+  const cases = [
+    { body: bodyOf(page({ board: "https://github.com/orgs/acme/projects/1", stale: true, prCards: [] })), prs: "Offene Pull Requests", updated: "Stand: " },
+    { body: bodyOf(renderStatusPage({ jobs: [], board: "https://github.com/orgs/acme/projects/1", updatedAt: NOW, stale: true, recent: [], prCards: [] }, { lang: "en" })), prs: "Open pull requests", updated: "Updated: " },
+  ];
+  for (const { body, prs, updated } of cases) {
+    const headerEnd = pos(body, `</header>`) + "</header>".length;
+    assert.match(body.slice(headerEnd), /^\s*<p id="refresh-countdown"/, "Countdown folgt direkt dem Header");
+    const countdown = pos(body, `<p id="refresh-countdown"`);
+    const hint = pos(body, `<noscript><p class="meta">`);
+    const script = pos(body, `<script id="refresh-countdown-script">`);
+    assert.ok(countdown < hint && hint < script);
+    for (const later of [`https://github.com/orgs/acme/projects/1`, `<p class="stale">`, prs]) assert.ok(script < pos(body, later), `${later} nach dem Countdown`);
+    const stand = pos(body, `<p class="meta">${updated}`);
+    assert.ok(stand > pos(body, prs), "Stand-Zeile bleibt unten");
+    assert.ok(stand < pos(body, `<footer class="site-footer">`));
+  }
+});
+
+test("Seite: Meta-Refresh und <noscript>-Hinweis nennen 30 s, DE/EN, mit und ohne ?lang (EC-1)", () => {
+  assert.ok(page().includes(`<noscript><meta http-equiv="refresh" content="30"></noscript>`));
+  assert.ok(renderStatusPage({ jobs: [], board: null, updatedAt: NOW, stale: false, recent: [] }, { lang: "de" }).includes(`<noscript><meta http-equiv="refresh" content="30; url=?lang=de"></noscript>`));
+  assert.ok(enPage().includes(`<noscript><meta http-equiv="refresh" content="30; url=?lang=en"></noscript>`));
+  assert.ok(page().includes(`<noscript><p class="meta">Lädt alle 30 s neu.</p></noscript>`));
+  assert.ok(enPage().includes(`<noscript><p class="meta">Reloads every 30 s.</p></noscript>`));
+  assert.match(page(), /<p id="refresh-countdown"[^>]* data-seconds="30"/);
 });
 
 // SF-8 (#34): Design-Tokens aus der Spec, Werte unabhängig vom Code als Literale abgeschrieben.

@@ -654,6 +654,9 @@ export function renderStatusPage(view: StatusView, opts: PageOptions = {}): stri
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <noscript><meta http-equiv="refresh" content="${refresh}"></noscript>
 <title>${escapeHtml(t(lang, "page.title"))}</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Big+Shoulders+Display:wght@700;800&amp;family=Public+Sans:wght@400;500;600;700&amp;family=IBM+Plex+Mono:wght@400;500;600&amp;display=swap">
 <style>
 :root {
   --bg: #12171c; --surface: #1a2127; --surface-2: #212830; --line: rgba(255,255,255,.09);
@@ -669,13 +672,13 @@ export function renderStatusPage(view: StatusView, opts: PageOptions = {}): stri
     --warn: #a4680c; --warn-bg: rgba(164,104,12,.12);
   }
 }
-body { font-family: system-ui, sans-serif; margin: 2rem; color: var(--ink); background: var(--bg); }
+body { font-family: 'Public Sans', system-ui, sans-serif; margin: 2rem; color: var(--ink); background: var(--bg); }
 a { color: var(--accent); }
 @media (max-width: 600px) { body { margin: 1rem; } }
 .site-header { display: flex; flex-wrap: wrap; align-items: center; gap: 1rem 1.5rem; padding: 0 0 .75rem; margin: 0 0 .75rem; border-bottom: 3px solid var(--accent); }
 .site-header > a { min-width: 0; max-width: 100%; }
 .site-header img { display: block; max-height: 64px; max-width: 100%; }
-.site-header h1 { margin: 0; font-size: 1.6rem; font-weight: 700; letter-spacing: -.01em; }
+.site-header h1 { margin: 0; font-family: 'Big Shoulders Display', system-ui, sans-serif; font-size: 2rem; font-weight: 800; letter-spacing: .01em; line-height: 1.1; }
 .langs { margin-left: auto; display: inline-flex; border: 1px solid var(--line); border-radius: 999px; overflow: hidden; }
 .langs a { padding: .2rem .55rem; color: var(--ink-dim); font-size: .8rem; font-weight: 600; text-decoration: none; }
 .langs a + a { border-left: 1px solid var(--line); }
@@ -693,20 +696,21 @@ th, td { text-align: left; padding: .3rem .8rem; border-bottom: 1px solid var(--
 .pr-card { border: 1px solid var(--line); border-radius: 12px; padding: 1.15rem 1.2rem 1.3rem; background: var(--surface); min-width: 0; }
 .pr-card.error { border-color: var(--warn); background: var(--warn-bg); }
 .pr-card header { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: .5rem; }
-.pr-card h3 { margin: 0; font-size: 1rem; overflow-wrap: anywhere; }
-.pr-card .count { color: var(--ink-dim); font-size: .85rem; white-space: nowrap; }
+.pr-card h3 { margin: 0; font-family: 'Big Shoulders Display', system-ui, sans-serif; font-size: 1.35rem; font-weight: 700; letter-spacing: .01em; line-height: 1.15; overflow-wrap: anywhere; }
+.pr-card .count { font-family: 'IBM Plex Mono', system-ui, sans-serif; color: var(--ink-dim); font-size: .85rem; white-space: nowrap; }
 .pr-card ul { list-style: none; margin: .5rem 0 0; padding: 0; }
-.pr-card li { padding: .3rem 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+.pr-card li { font-family: 'IBM Plex Mono', system-ui, sans-serif; padding: .3rem 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
 .pr-card li:first-child { border-top: 0; }
+.pr-card li a { font-family: 'Public Sans', system-ui, sans-serif; }
 .calm { color: var(--good); font-size: .9rem; }
 .pr-error { color: var(--warn); font-size: .9rem; margin-bottom: .25rem; }
 .pr-error-detail { margin-top: 0; font-size: .8rem; color: var(--ink-dim); overflow-wrap: anywhere; }
-.chip { display: inline-block; padding: .14rem .5rem; border-radius: 999px; font-size: .75rem; font-weight: 600; white-space: nowrap; }
+.chip { font-family: 'IBM Plex Mono', system-ui, sans-serif; display: inline-block; padding: .14rem .5rem; border-radius: 999px; font-size: .75rem; font-weight: 600; white-space: nowrap; }
 .chip.ready { background: var(--good-bg); color: var(--good); }
 .chip.conflict { background: var(--warn-bg); color: var(--warn); }
 .chip.draft { background: var(--surface-2); color: var(--ink-dim); }
 .chip.checking { background: var(--warn-bg); color: var(--warn); }
-.checks { font-size: .75rem; white-space: nowrap; color: var(--ink-dim); }
+.checks { font-family: 'IBM Plex Mono', system-ui, sans-serif; font-size: .75rem; white-space: nowrap; color: var(--ink-dim); }
 .checks.ok { color: var(--good); }
 .checks.failed { color: var(--warn); font-weight: 600; }
 .checks.running { color: var(--warn); }

@@ -896,3 +896,30 @@ test("Status-Chips sind Pills in Token-Semantikfarben, Checks und Karten nutzen 
   assert.match(card, /background:\s*var\(--surface\)/);
   assert.match(rule(css, ".pr-cards"), /minmax\(min\(100%,/, "Grid bleibt auf schmalen Bildschirmen einspaltig");
 });
+
+const FONTS_URL = "https://fonts.googleapis.com/css2?family=Big+Shoulders+Display:wght@700;800&family=Public+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap";
+const decodeAttr = (v: string) => v.replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+
+test("Typografie: <head> bindet die Google-Fonts-URL aus der Spec per <link rel=stylesheet> ein (AK-1)", () => {
+  const head = page().match(/<head>([\s\S]*?)<\/head>/)?.[1] ?? "";
+  const hrefs = [...head.matchAll(/<link\s+rel="stylesheet"\s+href="([^"]*)"/g)].map((m) => decodeAttr(m[1]));
+  assert.deepEqual(hrefs, [FONTS_URL]);
+});
+
+test("Typografie: Titel in Big Shoulders, Fließtext in Public Sans, PR-Nummern/Chips/Checks in IBM Plex Mono, jeweils mit Fallback (AK-3, EC-1)", () => {
+  const css = styleOf(page());
+  const family = (selector: string) => rule(css, selector).match(/font-family:\s*([^;}]+)/)?.[1].trim();
+  const display = "'Big Shoulders Display', system-ui, sans-serif";
+  const sans = "'Public Sans', system-ui, sans-serif";
+  const mono = "'IBM Plex Mono', system-ui, sans-serif";
+  assert.equal(family("body"), sans);
+  assert.equal(family(".pr-card h3"), display);
+  assert.equal(family(".site-header h1"), display);
+  // Die PR-Nummer ist ein Textknoten "#N" im <li> (kein eigenes Element); der PR-Titel-Link bleibt Fließtext.
+  assert.equal(family(".pr-card li"), mono);
+  assert.equal(family(".pr-card li a"), sans);
+  assert.equal(family(".chip"), mono);
+  assert.equal(family(".checks"), mono);
+  assert.equal(family(".pr-card .count"), mono);
+  for (const m of css.matchAll(/font-family:\s*([^;}]+)/g)) assert.match(m[1].trim(), /, system-ui, sans-serif$/, `Fallback fehlt: ${m[1]}`);
+});

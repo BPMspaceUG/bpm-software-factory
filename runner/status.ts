@@ -654,11 +654,10 @@ export function renderStatusPage(view: StatusView, opts: PageOptions = {}): stri
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <noscript><meta http-equiv="refresh" content="${refresh}"></noscript>
 <title>${escapeHtml(t(lang, "page.title"))}</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Big+Shoulders+Display:wght@700;800&amp;family=Public+Sans:wght@400;500;600;700&amp;family=IBM+Plex+Mono:wght@400;500;600&amp;display=swap">
 <style>
 :root {
+  color-scheme: dark light;
   --bg: #12171c; --surface: #1a2127; --surface-2: #212830; --line: rgba(255,255,255,.09);
   --ink: #edf1f3; --ink-dim: #93a1ab; --ink-faint: #5c6a74;
   --accent: #52bcc8; --good: #74d183; --good-bg: rgba(116,209,131,.14);
@@ -679,7 +678,7 @@ a { color: var(--accent); }
 .site-header > a { min-width: 0; max-width: 100%; }
 .site-header img { display: block; max-height: 64px; max-width: 100%; }
 .site-header h1 { margin: 0; font-family: 'Big Shoulders Display', system-ui, sans-serif; font-size: 2rem; font-weight: 800; letter-spacing: .01em; line-height: 1.1; }
-.langs { margin-left: auto; display: inline-flex; border: 1px solid var(--line); border-radius: 999px; overflow: hidden; }
+.langs { margin-left: auto; display: inline-flex; border: 1px solid var(--line); border-radius: 4px; overflow: hidden; }
 .langs a { padding: .2rem .55rem; color: var(--ink-dim); font-size: .8rem; font-weight: 600; text-decoration: none; }
 .langs a + a { border-left: 1px solid var(--line); }
 .langs a:hover { color: var(--ink); background: var(--surface-2); }
@@ -714,7 +713,7 @@ th, td { text-align: left; padding: .3rem .8rem; border-bottom: 1px solid var(--
 .checks.ok { color: var(--good); }
 .checks.failed { color: var(--warn); font-weight: 600; }
 .checks.running { color: var(--warn); }
-.dev-link { display: inline-block; padding: .15rem .6rem; border: 1px solid var(--line); border-radius: 999px; font-size: .8rem; white-space: nowrap; text-decoration: none; }
+.dev-link { display: inline-block; padding: .15rem .6rem; border: 1px solid var(--line); border-radius: 4px; font-size: .8rem; white-space: nowrap; text-decoration: none; }
 </style>
 </head>
 <body>

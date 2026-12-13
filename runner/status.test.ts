@@ -843,7 +843,8 @@ const blockAfter = (css: string, start: number) => {
 };
 const varsIn = (block: string) => Object.fromEntries([...block.matchAll(/(--[\w-]+)\s*:\s*([^;}]+)/g)].map((m) => [m[1], m[2].trim()]));
 /** CSS ohne Kommentare und ohne die beiden Token-Definitionsblöcke. */
-const cssWithoutTokens = (css: string) => {
+const cssWithoutTokens = (input: string) => {
+  const css = input.replace(/\/\*[\s\S]*?\*\//g, "");
   const media = css.indexOf("@media (prefers-color-scheme: light)");
   let rest = media < 0 ? css : css.slice(0, media) + css.slice(css.indexOf("{", media) + blockAfter(css, media).length + 2);
   const root = rest.search(/(^|\n):root\s*\{/);
@@ -897,6 +898,7 @@ test("Status-Chips sind Pills in Token-Semantikfarben, Checks und Karten nutzen 
   assert.match(rule(css, ".pr-cards"), /minmax\(min\(100%,/, "Grid bleibt auf schmalen Bildschirmen einspaltig");
 });
 
+// SF-8 (#35): Typografie aus der Spec, Fonts-URL und Schriftfamilien unabhängig vom Code als Literale abgeschrieben.
 const FONTS_URL = "https://fonts.googleapis.com/css2?family=Big+Shoulders+Display:wght@700;800&family=Public+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap";
 const decodeAttr = (v: string) => v.replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
 

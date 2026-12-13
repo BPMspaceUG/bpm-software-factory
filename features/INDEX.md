@@ -1,6 +1,6 @@
 # Features
 
-Nächste freie ID: SF-7
+Nächste freie ID: SF-13
 
 | ID | Feature | Status | Ordner |
 |----|---------|--------|--------|
@@ -10,3 +10,9 @@ Nächste freie ID: SF-7
 | SF-4 | Preview-Ports ohne Login, wenn kein Passwort konfiguriert | Done | features/SF-4-preview-no-auth/ |
 | SF-5 | Repo-Besitz zwischen mehreren Factory-Instanzen | Planned | features/SF-5-repo-ownership-marker/ |
 | SF-6 | Verwaiste Preview-Slots und Endlos-Crash-Loop | Planned | features/SF-6-preview-slot-leaks/ |
+| SF-7 | Pro-Repo-PR-Dashboard auf der Statusseite | Planned | features/SF-7-repo-pr-dashboard/ |
+| SF-8 | Verbindliches visuelles Design der Statusseite | Planned | features/SF-8-status-page-visual-design/ |
+| SF-9 | Offene-PRs-Kacheln zuoberst auf der Statusseite | Planned | features/SF-9-pr-cards-on-top/ |
+| SF-10 | Externe Links in neuem Tab | Planned | features/SF-10-external-links-new-tab/ |
+| SF-11 | Countdown oben, Reload-Button | Planned | features/SF-11-countdown-top-and-reload-button/ |
+| SF-12 | Kacheln einklappen und Rahmenfarbe für viele Repos | Planned | features/SF-12-pr-card-collapse-and-action-border/ |

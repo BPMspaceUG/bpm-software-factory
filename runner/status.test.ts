@@ -606,7 +606,27 @@ test("Seite: eine Karte pro Repo mit „X offen“ (Drafts zählen mit), PRs mit
   assert.match(blog, /Kein Rückstand/);
   assert.doesNotMatch(blog, /<li/);
   assert.match(html, /<td>acme\/shop<\/td>/, "Job-Tabelle bleibt");
-  assert.ok(html.indexOf("Kürzlich beendet") < html.indexOf(`<article class="pr-card`), "Karten unter den Job-Tabellen");
+  assert.ok(html.indexOf(`<article class="pr-card`) < html.indexOf("<h2>Laufende Jobs</h2>"), "Karten über den Job-Tabellen (SF-9)");
+});
+
+test("Seite: „Offene Pull Requests“ steht zwischen Kopfbereich und Job-Tabellen, auch ohne offene PRs (SF-9 AK-1)", () => {
+  for (const html of [
+    page({ board: "https://github.com/orgs/acme/projects/3", stale: true, prCards: [] }),
+    page({ board: "https://github.com/orgs/acme/projects/3", stale: true, prCards: [{ repo: "acme/blog", status: "ok", prs: [] }] }),
+  ]) {
+    const at = (needle: string) => {
+      const i = html.indexOf(needle);
+      assert.ok(i >= 0, `${needle} fehlt`);
+      return i;
+    };
+    const order = [
+      at('class="site-header"'), at("projects/3"), at('class="stale"'),
+      at("<h2>Offene Pull Requests</h2>"),
+      at("<h2>Laufende Jobs</h2>"), at("<h2>Kürzlich beendet</h2>"),
+      at('class="meta"'), at('class="site-footer"'),
+    ];
+    assert.deepEqual([...order].sort((a, b) => a - b), order);
+  }
 });
 
 test("Seite: Fehler betrifft nur die Karte des Repos, Fehlertext escaped; noch nicht geladen ist kein Fehler", () => {

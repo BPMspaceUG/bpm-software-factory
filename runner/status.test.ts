@@ -5,7 +5,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import {
-  boardUrl, createJobSource, createOwnerType, DEFAULT_STATUS_PORT, inspectFactoryContainers, jobRows, readTail, RECENT_MAX_ROWS, recentRuns, renderStatusPage, STATUS_REFRESH_SECONDS, startStatusServer, statusPort,
+  boardUrl, createJobSource, langFromUrl, parseLang, readBuildInfo, t, TRANSLATIONS, createOwnerType, DEFAULT_STATUS_PORT, inspectFactoryContainers, jobRows, readTail, RECENT_MAX_ROWS, recentRuns, renderStatusPage, STATUS_REFRESH_SECONDS, startStatusServer, statusPort,
 } from "./status.ts";
 import type { AddressInfo } from "node:net";
 import { once } from "node:events";
@@ -92,6 +92,8 @@ test("Status-Port: Standard außerhalb der Vorschau-Ports, Config-Wert gewinnt",
   assert.equal(statusPort({ statusPort: 8123 }), 8123);
 });
 
+/** Seite ohne die festen BPM-Space-Logos aus Header und Footer, damit Escaping-Tests jedes andere <img> finden. */
+const withoutLogo = (html: string) => html.replace(/<img src="https:\/\/www\.bpmspace\.com\/assets\/img\/bpmspace_weblogo\.png" alt="BPMspace">/g, "");
 const page = (extra: Partial<Parameters<typeof renderStatusPage>[0]> = {}) =>
   renderStatusPage({ jobs: [], board: null, updatedAt: NOW, stale: false, recent: [], ...extra });
 
@@ -123,7 +125,7 @@ test("Seite: Label-Werte werden HTML-escaped", () => {
     "sf.phase": "<b>build</b>", "sf.mode": "a&b'c",
   });
   const html = page({ jobs: jobRows([evil], NOW) });
-  assert.doesNotMatch(html, /<script>|<img|<b>/);
+  assert.doesNotMatch(withoutLogo(html), /<script>|<img|<b>/);
   assert.match(html, /&lt;script&gt;alert\(&quot;r&quot;\)&lt;\/script&gt;/);
   assert.match(html, /1&quot;&gt;&lt;img src=x onerror=alert\(1\)&gt;/);
   assert.match(html, /a&amp;b&#39;c/);
@@ -297,7 +299,7 @@ test("Seite: Werte aus metrics.jsonl werden HTML-escaped (AK-5)", () => {
     repo: `<script>x</script>`, issue: `1"><img src=x>`, phase: "<b>p</b>", mode: "a&b", status: `'"`,
   }), NOW);
   const html = page({ recent });
-  assert.doesNotMatch(html, /<script>|<img|<b>/);
+  assert.doesNotMatch(withoutLogo(html), /<script>|<img|<b>/);
   assert.match(html, /&lt;script&gt;x&lt;\/script&gt;/);
   assert.match(html, /#1&quot;&gt;&lt;img src=x&gt;/);
   assert.match(html, /a&amp;b/);
@@ -338,4 +340,113 @@ test("Kürzlich beendet: Einträge mehr als 5 min in der Zukunft fallen weg, kle
     metric("2027-01-01T00:00:00Z", { issue: 3 }), // weit in der Zukunft: fällt weg
   ].join("\n");
   assert.deepEqual(recentRuns(text, NOW).map((r) => r.issue), ["1"]);
+});
+
+// --- SF-7 (#28): Header/Footer nach Taildash-Vertrag, EN/DE, Build-Info ---
+
+test("Sprache: Standard DE, ?lang=en ergibt EN, unbekannte oder fehlende Werte fallen ohne Fehler auf DE zurück", () => {
+  assert.equal(parseLang(undefined), "de");
+  assert.equal(parseLang("en"), "en");
+  assert.equal(parseLang("EN"), "en");
+  assert.equal(parseLang("de"), "de");
+  for (const bad of ["fr", "", "<script>", null, 42, ["en"]]) assert.equal(parseLang(bad), "de", String(bad));
+  assert.equal(langFromUrl("/"), "de");
+  assert.equal(langFromUrl("/?lang=en"), "en");
+  assert.equal(langFromUrl("/?x=1&lang=en"), "en");
+  assert.equal(langFromUrl("/?lang=xx"), "de");
+  assert.equal(langFromUrl(undefined), "de");
+  assert.equal(langFromUrl("//%%%"), "de");
+});
+
+test("Übersetzung: t(lang, key) liefert den Text der Sprache, Platzhalter werden ersetzt, jede Sprache hat alle Schlüssel", () => {
+  assert.equal(t("de", "jobs.title"), "Laufende Jobs");
+  assert.equal(t("en", "jobs.title"), "Running jobs");
+  assert.equal(t("en", "meta.updated", { at: "X", seconds: 10 }), "Updated: X · reloads every 10 s");
+  assert.deepEqual(Object.keys(TRANSLATIONS.en).sort(), Object.keys(TRANSLATIONS.de).sort());
+});
+
+test("Seite: ohne Sprache deutsch, Header mit BPM-Space-Logo und EN/DE-Umschalter (DE aktiv)", () => {
+  const html = page();
+  assert.match(html, /<html lang="de">/);
+  assert.match(html, /<header class="site-header">/);
+  assert.match(html, /<img src="https:\/\/www\.bpmspace\.com\/assets\/img\/bpmspace_weblogo\.png" alt="BPMspace">/);
+  assert.match(html, /<div class="langs" role="group"[^>]*>/);
+  assert.match(html, /<a href="\?lang=en" lang="en" hreflang="en"[^>]*>EN<\/a>/);
+  assert.match(html, /<a href="\?lang=de" lang="de" hreflang="de"[^>]*aria-current="true"[^>]*>DE<\/a>/);
+});
+
+test("Seite: mit EN sind alle festen Texte englisch, auch Job-Tabellen, Hinweise und Stand-Zeile", () => {
+  const jobs = jobRows([job("acme/shop", 12, "build", "new", "2026-12-11T11:59:30Z")], NOW);
+  const recent = recentRuns(metric("2026-12-11T11:30:00Z", { seconds: 10 }), NOW);
+  const en = renderStatusPage({ jobs, board: "https://github.com/orgs/acme/projects/3", updatedAt: NOW, stale: true, recent }, { lang: "en" });
+  assert.match(en, /<html lang="en">/);
+  for (const text of ["<h2>Running jobs</h2>", "<h2>Recently finished</h2>", "<th>Mode</th>", "<th>Runtime</th>", "<th>Result</th>",
+    "<th>Duration</th>", "<th>Ended</th>", "Open board", "out of date", "Updated: 2026-12-11 12:00:00 UTC · reloads every 10 s",
+    "<td>under 1 min</td>"]) assert.ok(en.includes(text), text);
+  for (const de of ["Laufende", "Kürzlich", "Modus", "Laufzeit", "Ergebnis", "Dauer", "Zum Board", "nicht aktuell", "Stand:", "lädt", "unter 1 min", "unbekannt"]) {
+    assert.ok(!en.includes(de), de);
+  }
+  assert.match(en, /<a href="\?lang=en"[^>]*aria-current="true"[^>]*>EN<\/a>/);
+  const empty = renderStatusPage({ jobs: [], board: null, updatedAt: null, stale: false, recent: [] }, { lang: "en" });
+  for (const text of ["No running jobs.", "No finished runs in the last 24 hours.", "not determined yet"]) assert.ok(empty.includes(text), text);
+});
+
+test("Seite: das automatische Neuladen behält die gewählte Sprache", () => {
+  const view = { jobs: [], board: null, updatedAt: NOW, stale: false, recent: [] };
+  assert.match(renderStatusPage(view, { lang: "en" }), new RegExp(`<meta http-equiv="refresh" content="${STATUS_REFRESH_SECONDS}; url=\\?lang=en">`));
+  assert.match(renderStatusPage(view, { lang: "de" }), new RegExp(`<meta http-equiv="refresh" content="${STATUS_REFRESH_SECONDS}; url=\\?lang=de">`));
+});
+
+test("Server: übergibt die Sprache aus ?lang= an render, ungültige Werte ergeben DE", async () => {
+  const server = startStatusServer({ port: 0, render: async (lang) => `lang=${lang}`, log: () => {} });
+  await once(server, "listening");
+  const { port } = server.address() as AddressInfo;
+  try {
+    assert.equal(await (await fetch(`http://127.0.0.1:${port}/?lang=en`)).text(), "lang=en");
+    assert.equal(await (await fetch(`http://127.0.0.1:${port}/?lang=xx`)).text(), "lang=de");
+    assert.equal(await (await fetch(`http://127.0.0.1:${port}/`)).text(), "lang=de");
+  } finally {
+    server.close();
+  }
+});
+
+const fakeGit = (answers: Record<string, string>) => (args: string[]) => {
+  const key = args.join(" ");
+  if (!(key in answers)) throw new Error(`unerwarteter git-Aufruf: ${key}`);
+  return answers[key];
+};
+
+test("Build-Info: Version, Commit und Commit-Datum aus git, Build-Datum ist der Runner-Start", () => {
+  const build = readBuildInfo(fakeGit({
+    "describe --always": "v1.2-3-gabc1234\n", "rev-parse --short HEAD": "abc1234\n", "log -1 --format=%cI": "2026-12-12T08:15:00+01:00\n",
+  }), NOW);
+  assert.deepEqual(build, { version: "v1.2-3-gabc1234", sha: "abc1234", commitDate: "2026-12-12 07:15 UTC", buildDate: "2026-12-11 12:00 UTC" });
+});
+
+test("Build-Info: ohne git (oder mit leerer Ausgabe) unbekannt statt Fehler, im Footer „unbekannt“/„unknown“", () => {
+  const build = readBuildInfo(() => { throw new Error("git: not found"); }, NOW);
+  assert.deepEqual(build, { version: null, sha: null, commitDate: null, buildDate: "2026-12-11 12:00 UTC" });
+  assert.equal(readBuildInfo(fakeGit({ "describe --always": "", "rev-parse --short HEAD": " \n", "log -1 --format=%cI": "kaputt" }), NOW).commitDate, null);
+  const view = { jobs: [], board: null, updatedAt: NOW, stale: false, recent: [] };
+  const footer = (html: string) => html.slice(html.indexOf(`<footer class="site-footer">`), html.indexOf("</footer>"));
+  const de = footer(renderStatusPage(view, { lang: "de", build }));
+  assert.match(de, /© BPMspace/);
+  assert.match(de, /Version <code>unbekannt<\/code>/);
+  assert.match(de, /Commit <code>unbekannt<\/code> vom unbekannt/);
+  assert.match(de, /2026-12-11 12:00 UTC/);
+  const en = footer(renderStatusPage(view, { lang: "en", build }));
+  assert.match(en, /Version <code>unknown<\/code>/);
+  assert.match(en, /Commit <code>unknown<\/code> from unknown/);
+  assert.doesNotMatch(en, /unbekannt/);
+});
+
+test("Footer: Copyright, Version, Commit, Commit-Datum und Build-Datum, alle Werte HTML-escaped", () => {
+  const build = { version: `<script>v</script>`, sha: `a"b`, commitDate: "2026-12-12 07:15 UTC", buildDate: "2026-12-11 12:00 UTC" };
+  const html = renderStatusPage({ jobs: [], board: null, updatedAt: NOW, stale: false, recent: [] }, { lang: "de", build });
+  const footer = html.slice(html.indexOf(`<footer class="site-footer">`), html.indexOf("</footer>"));
+  assert.match(footer, /<img src="https:\/\/www\.bpmspace\.com\/assets\/img\/bpmspace_weblogo\.png" alt="BPMspace">/);
+  assert.match(footer, /Version <code>&lt;script&gt;v&lt;\/script&gt;<\/code>/);
+  assert.match(footer, /Commit <code>a&quot;b<\/code> vom 2026-12-12 07:15 UTC/);
+  assert.match(footer, /Gestartet 2026-12-11 12:00 UTC/);
+  assert.doesNotMatch(withoutLogo(html), /<script>/);
 });

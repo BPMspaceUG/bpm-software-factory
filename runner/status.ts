@@ -12,6 +12,93 @@ export const DEFAULT_STATUS_PORT = 3900;
 /** Wie lange ein Docker-Aufruf für die Statusseite dauern darf, bevor der letzte Stand angezeigt wird. */
 export const STATUS_DOCKER_TIMEOUT_MS = 5_000;
 
+// --- Sprache (SF-7, #28) ---
+// Alle festen Texte der Seite stehen in TRANSLATIONS. Neue Abschnitte ergänzen dort ihre Schlüssel (erst DE, dann EN;
+// der Typ erzwingt, dass EN jeden DE-Schlüssel hat) und holen den Text mit t(lang, key, vars).
+
+export type Lang = "de" | "en";
+export const LANGS: readonly Lang[] = ["de", "en"];
+export const DEFAULT_LANG: Lang = "de";
+
+const DE = {
+  "page.title": "Software Factory – Status",
+  "header.title": "Software Factory",
+  "lang.group": "Sprache / Language",
+  "board.link": "Zum Board",
+  "stale.notice": "Live-Daten sind gerade nicht aktuell (Docker antwortet nicht). Angezeigt wird der letzte erfolgreiche Stand.",
+  "meta.updated": "Stand: {at} · lädt alle {seconds} s neu",
+  "meta.never": "noch nicht ermittelt",
+  "jobs.title": "Laufende Jobs",
+  "jobs.empty": "Keine laufenden Jobs.",
+  "recent.title": "Kürzlich beendet",
+  "recent.empty": "Keine beendeten Läufe in den letzten 24 Stunden.",
+  "col.repo": "Repo",
+  "col.issue": "Issue",
+  "col.phase": "Phase",
+  "col.mode": "Modus",
+  "col.runtime": "Laufzeit",
+  "col.result": "Ergebnis",
+  "col.duration": "Dauer",
+  "col.ended": "Ende",
+  "runtime.underMinute": "unter 1 min",
+  "footer.copyright": "© BPMspace",
+  "footer.version": "Version",
+  "footer.commit": "Commit",
+  "footer.from": "vom",
+  "footer.built": "Gestartet",
+  "build.unknown": "unbekannt",
+} as const;
+
+export type TextKey = keyof typeof DE;
+
+export const TRANSLATIONS: Record<Lang, Record<TextKey, string>> = {
+  de: DE,
+  en: {
+    "page.title": "Software Factory – Status",
+    "header.title": "Software Factory",
+    "lang.group": "Language / Sprache",
+    "board.link": "Open board",
+    "stale.notice": "Live data is currently out of date (Docker is not responding). Showing the last successful state.",
+    "meta.updated": "Updated: {at} · reloads every {seconds} s",
+    "meta.never": "not determined yet",
+    "jobs.title": "Running jobs",
+    "jobs.empty": "No running jobs.",
+    "recent.title": "Recently finished",
+    "recent.empty": "No finished runs in the last 24 hours.",
+    "col.repo": "Repo",
+    "col.issue": "Issue",
+    "col.phase": "Phase",
+    "col.mode": "Mode",
+    "col.runtime": "Runtime",
+    "col.result": "Result",
+    "col.duration": "Duration",
+    "col.ended": "Ended",
+    "runtime.underMinute": "under 1 min",
+    "footer.copyright": "© BPMspace",
+    "footer.version": "Version",
+    "footer.commit": "Commit",
+    "footer.from": "from",
+    "footer.built": "Started",
+    "build.unknown": "unknown",
+  },
+};
+
+/** Fester Text in der Sprache; {name} wird durch vars[name] ersetzt (nicht escaped). */
+export function t(lang: Lang, key: TextKey, vars: Record<string, string | number> = {}): string {
+  return TRANSLATIONS[lang][key].replace(/\{(\w+)\}/g, (m, name) => (name in vars ? String(vars[name]) : m));
+}
+
+/** Sprache aus einem Parameterwert (`?lang=`): en/de ohne Rücksicht auf Groß-/Kleinschreibung, alles andere ergibt DE. */
+export function parseLang(value: unknown): Lang {
+  const v = typeof value === "string" ? value.toLowerCase() : "";
+  return (LANGS as readonly string[]).includes(v) ? (v as Lang) : DEFAULT_LANG;
+}
+
+/** Sprache aus der Request-URL (Pfad mit Query). Wirft nie. */
+export function langFromUrl(url: string | undefined): Lang {
+  try { return parseLang(new URL(url ?? "/", "http://x").searchParams.get("lang")); } catch { return DEFAULT_LANG; }
+}
+
 export const statusPort = (cfg: { statusPort?: number }) => cfg.statusPort ?? DEFAULT_STATUS_PORT;
 
 /** Art des Board-Besitzers, wie `gh api users/<owner> --jq .type` sie liefert. */
@@ -226,53 +313,126 @@ const section = (title: string, body: string) => `<section>\n<h2>${escapeHtml(ti
 const issueCell = (r: { issue: string; issueUrl: string | null }) =>
   r.issueUrl ? `<a href="${escapeHtml(r.issueUrl)}">#${escapeHtml(r.issue)}</a>` : `#${escapeHtml(r.issue)}`;
 
-function jobsSection(jobs: JobRow[]): string {
-  if (!jobs.length) return section("Laufende Jobs", `<p class="empty">Keine laufenden Jobs.</p>`);
+/** Zeilen tragen Laufzeiten als (deutschen) Text aus formatRuntime; der einzige sprachabhängige Wert ist „unter 1 min“. */
+const runtimeText = (lang: Lang, s: string) => (s === t("de", "runtime.underMinute") ? t(lang, "runtime.underMinute") : s);
+
+const table = (lang: Lang, cols: TextKey[], rows: string[]) =>
+  `<div class="scroll"><table>\n<thead><tr>${cols.map((c) => `<th>${escapeHtml(t(lang, c))}</th>`).join("")}</tr></thead>\n<tbody>\n${rows.join("\n")}\n</tbody>\n</table></div>`;
+
+function jobsSection(lang: Lang, jobs: JobRow[]): string {
+  const title = t(lang, "jobs.title");
+  if (!jobs.length) return section(title, `<p class="empty">${escapeHtml(t(lang, "jobs.empty"))}</p>`);
   const rows = jobs.map((j) =>
-    `<tr><td>${escapeHtml(j.repo)}</td><td>${issueCell(j)}</td><td>${escapeHtml(j.phase)}</td><td>${escapeHtml(j.mode)}</td><td>${escapeHtml(j.runtime)}</td></tr>`);
-  return section("Laufende Jobs",
-    `<div class="scroll"><table>\n<thead><tr><th>Repo</th><th>Issue</th><th>Phase</th><th>Modus</th><th>Laufzeit</th></tr></thead>\n<tbody>\n${rows.join("\n")}\n</tbody>\n</table></div>`);
+    `<tr><td>${escapeHtml(j.repo)}</td><td>${issueCell(j)}</td><td>${escapeHtml(j.phase)}</td><td>${escapeHtml(j.mode)}</td><td>${escapeHtml(runtimeText(lang, j.runtime))}</td></tr>`);
+  return section(title, table(lang, ["col.repo", "col.issue", "col.phase", "col.mode", "col.runtime"], rows));
 }
 
-function recentSection(runs: RunRow[]): string {
-  const title = "Kürzlich beendet";
-  if (!runs.length) return section(title, `<p class="empty">Keine beendeten Läufe in den letzten 24 Stunden.</p>`);
+function recentSection(lang: Lang, runs: RunRow[]): string {
+  const title = t(lang, "recent.title");
+  if (!runs.length) return section(title, `<p class="empty">${escapeHtml(t(lang, "recent.empty"))}</p>`);
   const rows = runs.map((r) =>
     `<tr><td>${escapeHtml(r.repo)}</td><td>${issueCell(r)}</td><td>${escapeHtml(r.phase)}</td><td>${escapeHtml(r.mode)}</td>`
-      + `<td>${escapeHtml(r.status)}</td><td>${escapeHtml(r.duration)}</td><td>${escapeHtml(r.endedAt)}</td></tr>`);
-  return section(title,
-    `<div class="scroll"><table>\n<thead><tr><th>Repo</th><th>Issue</th><th>Phase</th><th>Modus</th><th>Ergebnis</th><th>Dauer</th><th>Ende</th></tr></thead>\n<tbody>\n${rows.join("\n")}\n</tbody>\n</table></div>`);
+      + `<td>${escapeHtml(r.status)}</td><td>${escapeHtml(runtimeText(lang, r.duration))}</td><td>${escapeHtml(r.endedAt)}</td></tr>`);
+  return section(title, table(lang, ["col.repo", "col.issue", "col.phase", "col.mode", "col.result", "col.duration", "col.ended"], rows));
 }
 
-export function renderStatusPage(view: StatusView): string {
-  const updated = view.updatedAt === null ? "noch nicht ermittelt" : utc(view.updatedAt, true);
-  const notice = view.stale
-    ? `<p class="stale">Live-Daten sind gerade nicht aktuell (Docker antwortet nicht). Angezeigt wird der letzte erfolgreiche Stand.</p>` : "";
-  const board = view.board ? `<p><a href="${escapeHtml(view.board)}">Zum Board</a></p>` : "";
+/** Logo von bpmspace.com, wie im Taildash-Vertrag (bpm-taildash src/Layout.php). */
+export const BPMSPACE_LOGO = "https://www.bpmspace.com/assets/img/bpmspace_weblogo.png";
+
+/** EN/DE-Umschalter wie Lang::switcher() in bpm-taildash: Links auf dieselbe Seite mit `?lang=`, aktive Sprache markiert. */
+function langSwitcher(lang: Lang): string {
+  const names: Record<Lang, string> = { en: "English", de: "Deutsch" };
+  const links = (["en", "de"] as const).map((l) =>
+    `<a href="?lang=${l}" lang="${l}" hreflang="${l}" title="${names[l]}"${l === lang ? ` aria-current="true"` : ""}>${l.toUpperCase()}</a>`);
+  return `<div class="langs" role="group" aria-label="${escapeHtml(t(lang, "lang.group"))}">${links.join("")}</div>`;
+}
+
+/** Header nach Layout::header() aus bpm-taildash, ohne Navigation und Viewer-Anzeige. */
+function siteHeader(lang: Lang): string {
+  return `<header class="site-header">`
+    + `<a href="?lang=${lang}"><img src="${BPMSPACE_LOGO}" alt="BPMspace"></a>`
+    + `<h1>${escapeHtml(t(lang, "header.title"))}</h1>`
+    + langSwitcher(lang)
+    + `</header>`;
+}
+
+/** Was läuft, für den Footer. null = unbekannt (kein git o. Ä.), angezeigt als t(lang, "build.unknown"). */
+export type BuildInfo = { version: string | null; sha: string | null; commitDate: string | null; buildDate: string | null };
+
+/** Build-Info des Runners. Der Runner läuft ohne Build direkt aus dem Git-Checkout: Version, Commit und Commit-Datum
+ *  kommen aus git, als Build-Datum gilt der Start (startedAt). Einmal beim Start aufrufen. `git(args)` liefert die
+ *  Ausgabe oder wirft; jeder Fehler ergibt für diesen Wert null. Wirft nie. */
+export function readBuildInfo(git: (args: string[]) => string, startedAt: number): BuildInfo {
+  const ask = (...args: string[]) => { try { return git(args).trim() || null; } catch { return null; } };
+  const committed = Date.parse(ask("log", "-1", "--format=%cI") ?? "");
+  return {
+    version: ask("describe", "--always"),
+    sha: ask("rev-parse", "--short", "HEAD"),
+    commitDate: Number.isFinite(committed) ? utc(committed) : null,
+    buildDate: utc(startedAt),
+  };
+}
+
+/** Footer nach Layout::footer() aus bpm-taildash. */
+function siteFooter(lang: Lang, build: BuildInfo | undefined): string {
+  const v = (s: string | null | undefined) => escapeHtml(s ?? t(lang, "build.unknown"));
+  return `<footer class="site-footer">`
+    + `<img src="${BPMSPACE_LOGO}" alt="BPMspace">`
+    + `<span>${escapeHtml(t(lang, "footer.copyright"))}</span>`
+    + `<span>${escapeHtml(t(lang, "footer.version"))} <code>${v(build?.version)}</code></span>`
+    + `<span>${escapeHtml(t(lang, "footer.commit"))} <code>${v(build?.sha)}</code> ${escapeHtml(t(lang, "footer.from"))} ${v(build?.commitDate)}</span>`
+    + `<span>${escapeHtml(t(lang, "footer.built"))} ${v(build?.buildDate)}</span>`
+    + `</footer>`;
+}
+
+/** Optionen der Seite. lang: ohne Angabe DE, der Meta-Refresh lädt dann einfach dieselbe URL neu.
+ *  build: aus readBuildInfo, ohne Angabe zeigt der Footer überall „unbekannt“. */
+export type PageOptions = { lang?: Lang; build?: BuildInfo };
+
+export function renderStatusPage(view: StatusView, opts: PageOptions = {}): string {
+  const lang = opts.lang ?? DEFAULT_LANG;
+  const updated = view.updatedAt === null ? t(lang, "meta.never") : utc(view.updatedAt, true);
+  const notice = view.stale ? `<p class="stale">${escapeHtml(t(lang, "stale.notice"))}</p>` : "";
+  const board = view.board ? `<p><a href="${escapeHtml(view.board)}">${escapeHtml(t(lang, "board.link"))}</a></p>` : "";
+  const refresh = opts.lang ? `${STATUS_REFRESH_SECONDS}; url=?lang=${opts.lang}` : String(STATUS_REFRESH_SECONDS);
   return `<!doctype html>
-<html lang="de">
+<html lang="${lang}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="refresh" content="${STATUS_REFRESH_SECONDS}">
-<title>Software Factory – Status</title>
+<meta http-equiv="refresh" content="${refresh}">
+<title>${escapeHtml(t(lang, "page.title"))}</title>
 <style>
-body { font-family: system-ui, sans-serif; margin: 2rem; color: #222; }
+:root { --accent: #0c4ea4; --ink: #222; --muted: #666; --line: #ddd; --surface: #f4f6f9; --radius: 4px; }
+body { font-family: system-ui, sans-serif; margin: 2rem; color: var(--ink); }
 @media (max-width: 600px) { body { margin: 1rem; } }
+.site-header { display: flex; flex-wrap: wrap; align-items: center; gap: 1rem 1.5rem; padding: 0 0 .75rem; margin: 0 0 .75rem; border-bottom: 3px solid var(--accent); }
+.site-header > a { min-width: 0; max-width: 100%; }
+.site-header img { display: block; max-height: 64px; max-width: 100%; }
+.site-header h1 { margin: 0; font-size: 1.6rem; font-weight: 700; letter-spacing: -.01em; }
+.langs { margin-left: auto; display: inline-flex; border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; }
+.langs a { padding: .2rem .55rem; color: var(--muted); font-size: .8rem; font-weight: 600; text-decoration: none; }
+.langs a + a { border-left: 1px solid var(--line); }
+.langs a:hover { color: var(--ink); background: var(--surface); }
+.langs a[aria-current="true"] { color: #fff; background: var(--accent); }
+.site-footer { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1rem; margin: 2rem 0 0; padding: .75rem 0 0; border-top: 1px solid var(--line); color: var(--muted); font-size: .8rem; overflow-wrap: anywhere; }
+.site-footer img { height: 20px; }
+.site-footer code { color: var(--ink); }
 .scroll { overflow-x: auto; }
 table { border-collapse: collapse; }
-th, td { text-align: left; padding: .3rem .8rem; border-bottom: 1px solid #ddd; }
+th, td { text-align: left; padding: .3rem .8rem; border-bottom: 1px solid var(--line); }
 .stale { color: #8a6d00; font-size: .9rem; }
-.meta, .empty { color: #666; font-size: .9rem; }
+.meta, .empty { color: var(--muted); font-size: .9rem; }
 </style>
 </head>
 <body>
-<h1>Software Factory</h1>
+${siteHeader(lang)}
 ${board}
 ${notice}
-${jobsSection(view.jobs)}
-${recentSection(view.recent)}
-<p class="meta">Stand: ${escapeHtml(updated)} · lädt alle ${STATUS_REFRESH_SECONDS} s neu</p>
+${jobsSection(lang, view.jobs)}
+${recentSection(lang, view.recent)}
+<p class="meta">${escapeHtml(t(lang, "meta.updated", { at: updated, seconds: STATUS_REFRESH_SECONDS }))}</p>
+${siteFooter(lang, opts.build)}
 </body>
 </html>
 `;
@@ -280,12 +440,12 @@ ${recentSection(view.recent)}
 
 export type Log = (event: string, data?: Record<string, unknown>) => void;
 
-/** Startet den Statusserver, nur an 127.0.0.1. Blockiert nicht und wirft nicht: Fehler (z. B. Port belegt) werden
- *  geloggt, der Runner arbeitet weiter. */
-export function startStatusServer(opts: { port: number; render: () => Promise<string>; log: Log }): Server {
+/** Startet den Statusserver, nur an 127.0.0.1. render bekommt die Sprache aus `?lang=` (Standard DE).
+ *  Blockiert nicht und wirft nicht: Fehler (z. B. Port belegt) werden geloggt, der Runner arbeitet weiter. */
+export function startStatusServer(opts: { port: number; render: (lang: Lang) => Promise<string>; log: Log }): Server {
   const server = createServer((req, res) => {
     if (req.method !== "GET" && req.method !== "HEAD") { res.writeHead(405).end(); return; }
-    opts.render().then(
+    opts.render(langFromUrl(req.url)).then(
       (html) => res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" }).end(html),
       (e) => {
         opts.log("status:render-error", { error: String(e) });

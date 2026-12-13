@@ -7,9 +7,11 @@ import {
   appendFileSync, closeSync, constants, existsSync, fchownSync, fstatSync, mkdirSync, openSync, readFileSync, readSync,
   rmSync, statSync, writeFileSync, writeSync, chownSync,
 } from "node:fs";
-import { join } from "node:path";
+import { execFileSync } from "node:child_process";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
-  boardUrl, createJobSource, createOwnerType, inspectFactoryContainers, METRICS_TAIL_BYTES, readTail, recentRuns, renderStatusPage, startStatusServer, STATUS_DOCKER_TIMEOUT_MS, statusPort,
+  boardUrl, createJobSource, createOwnerType, inspectFactoryContainers, METRICS_TAIL_BYTES, readBuildInfo, readTail, recentRuns, renderStatusPage, startStatusServer, STATUS_DOCKER_TIMEOUT_MS, statusPort,
 } from "./status.ts";
 import { createSidecar } from "./sidecar.ts";
 
@@ -917,12 +919,16 @@ async function main() {
   void ownerType?.resolve(cfg.project?.owner);
   if (!once) {
     const jobs = createJobSource({ inspect: () => inspectFactoryContainers((args) => docker(args, undefined, STATUS_DOCKER_TIMEOUT_MS)) });
+    // Footer der Statusseite: einmal beim Start aus dem Git-Checkout des Runners, Build-Datum = jetzt (SF-7).
+    const build = readBuildInfo((args) => execFileSync("git", args, {
+      cwd: dirname(fileURLToPath(import.meta.url)), encoding: "utf8", timeout: 5_000, stdio: ["ignore", "pipe", "ignore"],
+    }), Date.now());
     startStatusServer({
       port: statusPort(cfg), log,
-      render: async () => renderStatusPage({
+      render: async (lang) => renderStatusPage({
         ...(await jobs()), board: boardUrl(cfg.project, ownerType?.current(cfg.project?.owner)),
         recent: recentRuns(readTail(join(cfg.dataDir, "metrics.jsonl"), METRICS_TAIL_BYTES), Date.now()),
-      }),
+      }, { lang, build }),
     });
   }
   CONTAINER_UID = Number((await docker(["run", "--rm", "--entrypoint", "id", cfg.image, "-u"])).trim());

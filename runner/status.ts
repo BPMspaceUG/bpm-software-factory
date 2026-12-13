@@ -28,6 +28,7 @@ const DE = {
   "stale.notice": "Live-Daten sind gerade nicht aktuell (Docker antwortet nicht). Angezeigt wird der letzte erfolgreiche Stand.",
   "meta.updated": "Stand: {at} · lädt alle {seconds} s neu",
   "meta.never": "noch nicht ermittelt",
+  "refresh.countdown": "Aktualisierung in {seconds} s",
   "jobs.title": "Laufende Jobs",
   "jobs.empty": "Keine laufenden Jobs.",
   "recent.title": "Kürzlich beendet",
@@ -70,6 +71,7 @@ export const TRANSLATIONS: Record<Lang, Record<TextKey, string>> = {
     "stale.notice": "Live data is currently out of date (Docker is not responding). Showing the last successful state.",
     "meta.updated": "Updated: {at} · reloads every {seconds} s",
     "meta.never": "not determined yet",
+    "refresh.countdown": "Refreshing in {seconds} s",
     "jobs.title": "Running jobs",
     "jobs.empty": "No running jobs.",
     "recent.title": "Recently finished",
@@ -526,6 +528,29 @@ function siteFooter(lang: Lang, build: BuildInfo | undefined): string {
     + `</footer>`;
 }
 
+/** Sichtbarer Countdown bis zum Neuladen (#31). Ohne JavaScript bleibt er verborgen, dann lädt der Meta-Refresh in
+ *  <noscript> neu; mit JavaScript ist der Meta-Refresh wirkungslos, also lädt nur das Skript neu (kein doppeltes Neuladen).
+ *  Ziel wie beim Meta-Refresh: mit gewählter Sprache `?lang=…`, sonst dieselbe URL. Die Seite hat keine CSP, Inline-Skript läuft. */
+function refreshCountdown(lang: Lang, chosen: Lang | undefined): string {
+  const url = chosen ? ` data-url="?lang=${chosen}"` : "";
+  return `<p id="refresh-countdown" class="meta" hidden data-seconds="${STATUS_REFRESH_SECONDS}" data-text="${escapeHtml(t(lang, "refresh.countdown"))}"${url}>`
+    + `${escapeHtml(t(lang, "refresh.countdown", { seconds: STATUS_REFRESH_SECONDS }))}</p>\n`
+    + `<script id="refresh-countdown-script">(function () {
+  var el = document.getElementById("refresh-countdown");
+  if (!el) return;
+  var left = Number(el.getAttribute("data-seconds")), text = el.getAttribute("data-text"), url = el.getAttribute("data-url");
+  function show() { el.textContent = text.replace("{seconds}", String(left)); }
+  show();
+  el.hidden = false;
+  var timer = setInterval(function () {
+    left--;
+    if (left > 0) { show(); return; }
+    clearInterval(timer);
+    if (url) location.assign(url); else location.reload();
+  }, 1000);
+})();</script>`;
+}
+
 /** Optionen der Seite. lang: ohne Angabe DE, der Meta-Refresh lädt dann einfach dieselbe URL neu.
  *  build: aus readBuildInfo, ohne Angabe zeigt der Footer überall „unbekannt“. */
 export type PageOptions = { lang?: Lang; build?: BuildInfo };
@@ -541,7 +566,7 @@ export function renderStatusPage(view: StatusView, opts: PageOptions = {}): stri
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="refresh" content="${refresh}">
+<noscript><meta http-equiv="refresh" content="${refresh}"></noscript>
 <title>${escapeHtml(t(lang, "page.title"))}</title>
 <style>
 :root { --accent: #0c4ea4; --ink: #222; --muted: #666; --line: #ddd; --surface: #f4f6f9; --radius: 4px; }
@@ -591,6 +616,7 @@ ${jobsSection(lang, view.jobs)}
 ${recentSection(lang, view.recent)}
 ${prSection(lang, view.prCards)}
 <p class="meta">${escapeHtml(t(lang, "meta.updated", { at: updated, seconds: STATUS_REFRESH_SECONDS }))}</p>
+${refreshCountdown(lang, opts.lang)}
 ${siteFooter(lang, opts.build)}
 </body>
 </html>

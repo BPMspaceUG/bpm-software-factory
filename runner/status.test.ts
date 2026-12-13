@@ -12,6 +12,7 @@ import { once } from "node:events";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { runInNewContext } from "node:vm";
 
 const NOW = Date.parse("2026-12-11T12:00:00Z");
 const box = (name: string, labels: Record<string, string>, running = true, startedAt = "2026-12-11T11:00:00Z") =>
@@ -628,4 +629,61 @@ test("PR-Quelle: Karten folgen den Repos aus der Config", async () => {
   await source.tick();
   repos = ["acme/blog", "acme/shop"];
   assert.deepEqual(source.cards().map((c) => [c.repo, c.status]), [["acme/blog", "pending"], ["acme/shop", "ok"]]);
+});
+
+// Countdown bis zum Neuladen (SF-7, #31). Das Inline-Skript läuft hier in einer Mini-Umgebung aus Element, Takt und location.
+
+/** Führt das Inline-Skript der Seite aus. tick() lässt eine Sekunde vergehen; node zeigt den Countdown, state das Neuladen. */
+function runCountdown(html: string) {
+  const script = html.match(/<script id="refresh-countdown-script">([\s\S]*?)<\/script>/)?.[1];
+  assert.ok(script, "Inline-Skript vorhanden");
+  const el = html.match(/<p id="refresh-countdown"[^>]*>/)?.[0];
+  assert.ok(el, "Countdown-Element vorhanden");
+  const attr = (name: string) => el.match(new RegExp(` ${name}="([^"]*)"`))?.[1] ?? null;
+  const node = { textContent: "", hidden: true, getAttribute: attr };
+  let interval: (() => void) | null = null;
+  const state = { goneTo: null as string | null, reloads: 0 };
+  runInNewContext(script, {
+    document: { getElementById: (id: string) => (id === "refresh-countdown" ? node : null) },
+    setInterval: (fn: () => void) => { interval = fn; return 1; },
+    clearInterval: () => { interval = null; },
+    location: { assign: (u: string) => { state.goneTo = u; state.reloads++; }, reload: () => { state.reloads++; } },
+  });
+  return { node, state, tick: () => interval?.() };
+}
+
+const enPage = () => renderStatusPage({ jobs: [], board: null, updatedAt: NOW, stale: false, recent: [] }, { lang: "en" });
+
+test("Seite: Countdown-Element mit Text in DE und EN und 10-s-Intervall, Meta-Refresh nur als Rückfall ohne JavaScript", () => {
+  const de = page();
+  assert.match(de, new RegExp(`<p id="refresh-countdown"[^>]* data-seconds="${STATUS_REFRESH_SECONDS}"`));
+  assert.ok(de.includes(` data-text="Aktualisierung in {seconds} s"`));
+  assert.ok(enPage().includes(` data-text="Refreshing in {seconds} s"`));
+  for (const html of [de, enPage()]) {
+    assert.match(html, /<noscript><meta http-equiv="refresh" content="[^"]*"><\/noscript>/);
+    assert.equal(html.match(/http-equiv="refresh"/g)?.length, 1);
+  }
+});
+
+test("Countdown: zählt jede Sekunde von 10 herunter und lädt bei 0 genau einmal neu, mit der gewählten Sprache", () => {
+  const { node, state, tick } = runCountdown(enPage());
+  assert.equal(node.hidden, false);
+  assert.equal(node.textContent, "Refreshing in 10 s");
+  tick();
+  assert.equal(node.textContent, "Refreshing in 9 s");
+  for (let i = 0; i < 8; i++) tick();
+  assert.equal(node.textContent, "Refreshing in 1 s");
+  assert.equal(state.reloads, 0);
+  tick();
+  assert.equal(state.goneTo, "?lang=en");
+  tick();
+  assert.equal(state.reloads, 1);
+});
+
+test("Countdown: ohne gewählte Sprache lädt er dieselbe URL neu, Text deutsch", () => {
+  const { node, state, tick } = runCountdown(page());
+  assert.equal(node.textContent, "Aktualisierung in 10 s");
+  for (let i = 0; i < 10; i++) tick();
+  assert.equal(state.reloads, 1);
+  assert.equal(state.goneTo, null);
 });

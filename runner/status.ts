@@ -17,7 +17,8 @@ export const STATUS_DOCKER_TIMEOUT_MS = 5_000;
 // der Typ erzwingt, dass EN jeden DE-Schlüssel hat) und holen den Text mit t(lang, key, vars).
 
 export type Lang = "de" | "en";
-export const LANGS: readonly Lang[] = ["de", "en"];
+/** Alle Sprachen, in der Reihenfolge des EN/DE-Umschalters. */
+export const LANGS: readonly Lang[] = ["en", "de"];
 export const DEFAULT_LANG: Lang = "de";
 
 const DE = {
@@ -26,7 +27,8 @@ const DE = {
   "lang.group": "Sprache / Language",
   "board.link": "Zum Board",
   "stale.notice": "Live-Daten sind gerade nicht aktuell (Docker antwortet nicht). Angezeigt wird der letzte erfolgreiche Stand.",
-  "meta.updated": "Stand: {at} · lädt alle {seconds} s neu",
+  "meta.updated": "Stand: {at}",
+  "refresh.noscript": "Lädt alle {seconds} s neu.",
   "meta.never": "noch nicht ermittelt",
   "refresh.countdown": "Aktualisierung in {seconds} s",
   "jobs.title": "Laufende Jobs",
@@ -46,12 +48,12 @@ const DE = {
   "footer.version": "Version",
   "footer.commit": "Commit",
   "footer.from": "vom",
-  "footer.built": "Gestartet",
+  "footer.built": "Gebaut",
   "build.unknown": "unbekannt",
   "prs.title": "Offene Pull Requests",
   "prs.open": "{count} offen",
   "prs.none": "Kein Rückstand – keine offenen PRs.",
-  "prs.error": "GitHub nicht erreichbar, nächster Versuch in Kürze.",
+  "prs.error": "GitHub-Abfrage fehlgeschlagen, nächster Versuch in Kürze.",
   "prs.pending": "PRs werden geladen …",
   "chip.ready": "bereit zu mergen",
   "chip.conflict": "Konflikt mit main",
@@ -61,6 +63,7 @@ const DE = {
   "checks.green": "{passed}/{total} grün",
   "checks.failed": "{count} fehlgeschlagen",
   "checks.running": "{count} laufen",
+  "checks.runningOne": "{count} läuft",
   "dev.open": "DEV öffnen",
 } as const;
 
@@ -74,7 +77,8 @@ export const TRANSLATIONS: Record<Lang, Record<TextKey, string>> = {
     "lang.group": "Language / Sprache",
     "board.link": "Open board",
     "stale.notice": "Live data is currently out of date (Docker is not responding). Showing the last successful state.",
-    "meta.updated": "Updated: {at} · reloads every {seconds} s",
+    "meta.updated": "Updated: {at}",
+    "refresh.noscript": "Reloads every {seconds} s.",
     "meta.never": "not determined yet",
     "refresh.countdown": "Refreshing in {seconds} s",
     "jobs.title": "Running jobs",
@@ -94,12 +98,12 @@ export const TRANSLATIONS: Record<Lang, Record<TextKey, string>> = {
     "footer.version": "Version",
     "footer.commit": "Commit",
     "footer.from": "from",
-    "footer.built": "Started",
+    "footer.built": "Built",
     "build.unknown": "unknown",
     "prs.title": "Open pull requests",
     "prs.open": "{count} open",
     "prs.none": "No backlog – no open PRs.",
-    "prs.error": "GitHub not reachable, retrying shortly.",
+    "prs.error": "GitHub request failed, retrying shortly.",
     "prs.pending": "PRs are loading …",
     "chip.ready": "ready to merge",
     "chip.conflict": "conflict with main",
@@ -109,6 +113,7 @@ export const TRANSLATIONS: Record<Lang, Record<TextKey, string>> = {
     "checks.green": "{passed}/{total} passed",
     "checks.failed": "{count} failed",
     "checks.running": "{count} running",
+    "checks.runningOne": "{count} running",
     "dev.open": "Open DEV",
   },
 };
@@ -193,8 +198,9 @@ export async function inspectFactoryContainers(docker: (args: string[]) => Promi
   return containers;
 }
 
-/** Eine Zeile der Tabelle „Laufende Jobs“. Alle Werte sind noch nicht escaped. */
-export type JobRow = { repo: string; issue: string; issueUrl: string | null; phase: string; mode: string; runtime: string };
+/** Eine Zeile der Tabelle „Laufende Jobs“. Alle Werte sind noch nicht escaped. runtimeMs wird erst beim Rendern
+ *  in der Sprache der Seite formatiert (formatRuntime). */
+export type JobRow = { repo: string; issue: string; issueUrl: string | null; phase: string; mode: string; runtimeMs: number };
 
 const issueLink = (repo: string, issue: string) =>
   /^[\w.-]+\/[\w.-]+$/.test(repo) && /^\d+$/.test(issue) ? `https://github.com/${repo}/issues/${issue}` : null;
@@ -203,9 +209,9 @@ const orDash = (v: unknown, fallback = "–") => (typeof v === "string" && v) ||
 /** Zeitpunkt als „YYYY-MM-DD HH:MM[:SS] UTC“. */
 const utc = (ms: number, withSeconds = false) => `${new Date(ms).toISOString().replace("T", " ").slice(0, withSeconds ? 19 : 16)} UTC`;
 
-/** Laufzeit kurz und lesbar: „unter 1 min“, „5 min“, „1 h 30 min“. */
-export function formatRuntime(ms: number): string {
-  if (!Number.isFinite(ms) || ms < 60_000) return "unter 1 min";
+/** Laufzeit kurz und lesbar in der Sprache: „unter 1 min“/„under 1 min“, „5 min“, „1 h 30 min“. */
+export function formatRuntime(ms: number, lang: Lang): string {
+  if (!Number.isFinite(ms) || ms < 60_000) return t(lang, "runtime.underMinute");
   const min = Math.floor(ms / 60_000);
   return min < 60 ? `${min} min` : `${Math.floor(min / 60)} h ${min % 60} min`;
 }
@@ -224,7 +230,7 @@ export function jobRows(containers: InspectedContainer[], now: number): JobRow[]
       const issue = l["sf.issue"] ?? "";
       return {
         repo, issue, issueUrl: issueLink(repo, issue), phase: orDash(l["sf.phase"]), mode: orDash(l["sf.mode"]),
-        runtime: formatRuntime(now - Date.parse(c.State?.StartedAt ?? "")),
+        runtimeMs: now - Date.parse(c.State?.StartedAt ?? ""),
       };
     });
 }
@@ -236,9 +242,10 @@ export const RECENT_MAX_ROWS = 200;
 /** Von metrics.jsonl wird höchstens so viel vom Ende gelesen. */
 export const METRICS_TAIL_BYTES = 256 * 1024;
 
-/** Eine Zeile der Tabelle „Kürzlich beendet“. Alle Werte sind noch nicht escaped. */
+/** Eine Zeile der Tabelle „Kürzlich beendet“. Alle Werte sind noch nicht escaped. durationMs: null = unbekannt („–“),
+ *  sonst beim Rendern mit formatRuntime formatiert. */
 export type RunRow = {
-  repo: string; issue: string; issueUrl: string | null; phase: string; mode: string; status: string; duration: string; endedAt: string;
+  repo: string; issue: string; issueUrl: string | null; phase: string; mode: string; status: string; durationMs: number | null; endedAt: string;
 };
 
 /** So weit darf ein Eintrag in der Zukunft liegen (Uhrabweichung), weiter vorne liegende fallen weg. */
@@ -261,7 +268,7 @@ export function recentRuns(jsonl: string, now: number): RunRow[] {
       end,
       row: {
         repo, issue, issueUrl: issueLink(repo, issue), phase: orDash(m.phase), mode: orDash(m.mode), status: orDash(m.status),
-        duration: typeof m.seconds === "number" && Number.isFinite(m.seconds) ? formatRuntime(m.seconds * 1000) : "–",
+        durationMs: typeof m.seconds === "number" && Number.isFinite(m.seconds) ? m.seconds * 1000 : null,
         endedAt: utc(end),
       },
     });
@@ -395,15 +402,17 @@ export type RepoPrCard =
 
 /** Mindestabstand zwischen zwei GitHub-Abfragen pro Repo. */
 export const PR_FETCH_INTERVAL_MS = 60_000;
-/** Zeitlimit einer GitHub-Abfrage für die PR-Karten. */
+/** Zeitlimit einer GitHub-Abfrage für die PR-Karten. Durchgesetzt vom Aufrufer (main.ts beendet den gh-Prozess). */
 export const PR_FETCH_TIMEOUT_MS = 30_000;
 
 /** Hält den zuletzt geholten PR-Stand pro Repo. tick() fragt jedes Repo aus repos(), dessen letzter Versuch mindestens
  *  intervalMs zurückliegt und das gerade nicht abgefragt wird (Fehler zählen als Versuch, nächster Versuch im nächsten
- *  Zyklus). cards() liest nur den Stand, fragt nie GitHub und wirft nie. Fehler und Zeitlimit betreffen nur das eine Repo. */
+ *  Zyklus). Repos, die nicht mehr in repos() stehen, werden vergessen. cards() liest nur den Stand, fragt nie GitHub und
+ *  wirft nie. Fehler betreffen nur das eine Repo. Das Zeitlimit liegt bei fetch (PR_FETCH_TIMEOUT_MS): eine hängende
+ *  Abfrage blockiert nur ihr eigenes Repo. */
 export function createPrSource(opts: {
   repos: () => string[]; fetch: (repo: string) => Promise<OpenPr[]>; log: Log;
-  now?: () => number; intervalMs?: number; timeoutMs?: number;
+  now?: () => number; intervalMs?: number;
 }) {
   const now = opts.now ?? Date.now;
   const interval = opts.intervalMs ?? PR_FETCH_INTERVAL_MS;
@@ -418,29 +427,25 @@ export function createPrSource(opts: {
     const e = entry(repo);
     e.busy = true;
     e.attemptAt = now();
-    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const prs = await Promise.race([
-        opts.fetch(repo),
-        new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("Zeitlimit")), opts.timeoutMs ?? PR_FETCH_TIMEOUT_MS); }),
-      ]);
-      e.card = { repo, status: "ok", prs };
+      e.card = { repo, status: "ok", prs: await opts.fetch(repo) };
     } catch (err) {
       const error = String(err instanceof Error ? err.message : err).slice(0, 300);
       if (e.card.status !== "error" || e.card.error !== error) opts.log("status:prs-error", { repo, error });
       e.card = { repo, status: "error", error };
     } finally {
-      clearTimeout(timer);
       e.busy = false;
     }
   }
 
   return {
     async tick(): Promise<void> {
-      const t = now();
-      const due = opts.repos().filter((repo) => {
+      const nowMs = now();
+      const repos = opts.repos();
+      for (const repo of state.keys()) if (!repos.includes(repo)) state.delete(repo);
+      const due = repos.filter((repo) => {
         const e = entry(repo);
-        return !e.busy && (e.attemptAt === null || t - e.attemptAt >= interval);
+        return !e.busy && (e.attemptAt === null || nowMs - e.attemptAt >= interval);
       });
       await Promise.all(due.map(refresh));
     },
@@ -498,8 +503,6 @@ const section = (title: string, body: string) => `<section>\n<h2>${escapeHtml(ti
 const issueCell = (r: { issue: string; issueUrl: string | null }) =>
   r.issueUrl ? `<a href="${escapeHtml(r.issueUrl)}">#${escapeHtml(r.issue)}</a>` : `#${escapeHtml(r.issue)}`;
 
-/** Zeilen tragen Laufzeiten als (deutschen) Text aus formatRuntime; der einzige sprachabhängige Wert ist „unter 1 min“. */
-const runtimeText = (lang: Lang, s: string) => (s === t("de", "runtime.underMinute") ? t(lang, "runtime.underMinute") : s);
 
 const table = (lang: Lang, cols: TextKey[], rows: string[]) =>
   `<div class="scroll"><table>\n<thead><tr>${cols.map((c) => `<th>${escapeHtml(t(lang, c))}</th>`).join("")}</tr></thead>\n<tbody>\n${rows.join("\n")}\n</tbody>\n</table></div>`;
@@ -508,7 +511,7 @@ function jobsSection(lang: Lang, jobs: JobRow[]): string {
   const title = t(lang, "jobs.title");
   if (!jobs.length) return section(title, `<p class="empty">${escapeHtml(t(lang, "jobs.empty"))}</p>`);
   const rows = jobs.map((j) =>
-    `<tr><td>${escapeHtml(j.repo)}</td><td>${issueCell(j)}</td><td>${escapeHtml(j.phase)}</td><td>${escapeHtml(j.mode)}</td><td>${escapeHtml(runtimeText(lang, j.runtime))}</td></tr>`);
+    `<tr><td>${escapeHtml(j.repo)}</td><td>${issueCell(j)}</td><td>${escapeHtml(j.phase)}</td><td>${escapeHtml(j.mode)}</td><td>${escapeHtml(formatRuntime(j.runtimeMs, lang))}</td></tr>`);
   return section(title, table(lang, ["col.repo", "col.issue", "col.phase", "col.mode", "col.runtime"], rows));
 }
 
@@ -517,7 +520,7 @@ function recentSection(lang: Lang, runs: RunRow[]): string {
   if (!runs.length) return section(title, `<p class="empty">${escapeHtml(t(lang, "recent.empty"))}</p>`);
   const rows = runs.map((r) =>
     `<tr><td>${escapeHtml(r.repo)}</td><td>${issueCell(r)}</td><td>${escapeHtml(r.phase)}</td><td>${escapeHtml(r.mode)}</td>`
-      + `<td>${escapeHtml(r.status)}</td><td>${escapeHtml(runtimeText(lang, r.duration))}</td><td>${escapeHtml(r.endedAt)}</td></tr>`);
+      + `<td>${escapeHtml(r.status)}</td><td>${escapeHtml(r.durationMs === null ? "–" : formatRuntime(r.durationMs, lang))}</td><td>${escapeHtml(r.endedAt)}</td></tr>`);
   return section(title, table(lang, ["col.repo", "col.issue", "col.phase", "col.mode", "col.result", "col.duration", "col.ended"], rows));
 }
 
@@ -525,17 +528,16 @@ const CHIP_TEXT: Record<PrMergeState, TextKey> = {
   ready: "chip.ready", conflict: "chip.conflict", draft: "chip.draft", checking: "chip.checking",
 };
 
-/** Checks-Zusammenfassung eines PRs: „3/3 grün“, „1 fehlgeschlagen · 2 laufen“ oder „keine CI-Checks konfiguriert“. */
+/** Checks-Zusammenfassung eines PRs: „3/3 grün“, gemischt „1/3 grün · 1 fehlgeschlagen · 1 läuft“ (grün und Gesamtzahl
+ *  bleiben sichtbar) oder „keine CI-Checks konfiguriert“. */
 function checksBadge(lang: Lang, c: ChecksSummary): string {
-  let cls: string;
-  let text: string;
-  if (!c.total) { cls = "none"; text = t(lang, "checks.none"); }
-  else if (!c.failed && !c.running) { cls = "ok"; text = t(lang, "checks.green", { passed: c.passed, total: c.total }); }
-  else {
-    cls = c.failed ? "failed" : "running";
-    text = [c.failed && t(lang, "checks.failed", { count: c.failed }), c.running && t(lang, "checks.running", { count: c.running })]
-      .filter(Boolean).join(" · ");
-  }
+  if (!c.total) return `<span class="checks none">${escapeHtml(t(lang, "checks.none"))}</span>`;
+  const cls = c.failed ? "failed" : c.running ? "running" : "ok";
+  const text = [
+    t(lang, "checks.green", { passed: c.passed, total: c.total }),
+    c.failed && t(lang, "checks.failed", { count: c.failed }),
+    c.running && t(lang, c.running === 1 ? "checks.runningOne" : "checks.running", { count: c.running }),
+  ].filter(Boolean).join(" · ");
   return `<span class="checks ${cls}">${escapeHtml(text)}</span>`;
 }
 
@@ -568,7 +570,7 @@ export const BPMSPACE_LOGO = "https://www.bpmspace.com/assets/img/bpmspace_weblo
 /** EN/DE-Umschalter wie Lang::switcher() in bpm-taildash: Links auf dieselbe Seite mit `?lang=`, aktive Sprache markiert. */
 function langSwitcher(lang: Lang): string {
   const names: Record<Lang, string> = { en: "English", de: "Deutsch" };
-  const links = (["en", "de"] as const).map((l) =>
+  const links = LANGS.map((l) =>
     `<a href="?lang=${l}" lang="${l}" hreflang="${l}" title="${names[l]}"${l === lang ? ` aria-current="true"` : ""}>${l.toUpperCase()}</a>`);
   return `<div class="langs" role="group" aria-label="${escapeHtml(t(lang, "lang.group"))}">${links.join("")}</div>`;
 }
@@ -611,13 +613,14 @@ function siteFooter(lang: Lang, build: BuildInfo | undefined): string {
     + `</footer>`;
 }
 
-/** Sichtbarer Countdown bis zum Neuladen (#31). Ohne JavaScript bleibt er verborgen, dann lädt der Meta-Refresh in
- *  <noscript> neu; mit JavaScript ist der Meta-Refresh wirkungslos, also lädt nur das Skript neu (kein doppeltes Neuladen).
+/** Sichtbarer Countdown bis zum Neuladen (#31). Ohne JavaScript bleibt er verborgen, dann steht dort ein <noscript>-Hinweis
+ *  und der Meta-Refresh in <noscript> lädt neu; mit JavaScript ist der Meta-Refresh wirkungslos, also lädt nur das Skript neu (kein doppeltes Neuladen).
  *  Ziel wie beim Meta-Refresh: mit gewählter Sprache `?lang=…`, sonst dieselbe URL. Die Seite hat keine CSP, Inline-Skript läuft. */
 function refreshCountdown(lang: Lang, chosen: Lang | undefined): string {
   const url = chosen ? ` data-url="?lang=${chosen}"` : "";
   return `<p id="refresh-countdown" class="meta" hidden data-seconds="${STATUS_REFRESH_SECONDS}" data-text="${escapeHtml(t(lang, "refresh.countdown"))}"${url}>`
     + `${escapeHtml(t(lang, "refresh.countdown", { seconds: STATUS_REFRESH_SECONDS }))}</p>\n`
+    + `<noscript><p class="meta">${escapeHtml(t(lang, "refresh.noscript", { seconds: STATUS_REFRESH_SECONDS }))}</p></noscript>\n`
     + `<script id="refresh-countdown-script">(function () {
   var el = document.getElementById("refresh-countdown");
   if (!el) return;
@@ -703,7 +706,7 @@ ${notice}
 ${jobsSection(lang, view.jobs)}
 ${recentSection(lang, view.recent)}
 ${prSection(lang, view.prCards, view.devLinks)}
-<p class="meta">${escapeHtml(t(lang, "meta.updated", { at: updated, seconds: STATUS_REFRESH_SECONDS }))}</p>
+<p class="meta">${escapeHtml(t(lang, "meta.updated", { at: updated }))}</p>
 ${refreshCountdown(lang, opts.lang)}
 ${siteFooter(lang, opts.build)}
 </body>

@@ -901,8 +901,13 @@ async function tick(cfg: Config) {
   await maybeImprove(cfg, slots.free).catch((e) => log("improve:error", { error: String(e) }));
 }
 
+/** Verzeichnis von main.ts im Git-Checkout des Runners. */
+const RUNNER_DIR = dirname(fileURLToPath(import.meta.url));
 /** Zuordnung Repo → DEV-URL für die Statusseite (SF-7, #30), liegt neben main.ts im Repo. */
-const DEV_LINKS_FILE = join(dirname(fileURLToPath(import.meta.url)), "dev-links.json");
+const DEV_LINKS_FILE = join(RUNNER_DIR, "dev-links.json");
+/** So oft schaut der Takt der PR-Karten nach fälligen Repos; GitHub fragt createPrSource pro Repo trotzdem höchstens
+ *  alle PR_FETCH_INTERVAL_MS. */
+const PR_TICK_INTERVAL_MS = 10_000;
 
 async function main() {
   const once = process.argv.includes("--once");
@@ -924,17 +929,17 @@ async function main() {
     const jobs = createJobSource({ inspect: () => inspectFactoryContainers((args) => docker(args, undefined, STATUS_DOCKER_TIMEOUT_MS)) });
     // Footer der Statusseite: einmal beim Start aus dem Git-Checkout des Runners, Build-Datum = jetzt (SF-7).
     const build = readBuildInfo((args) => execFileSync("git", args, {
-      cwd: dirname(fileURLToPath(import.meta.url)), encoding: "utf8", timeout: 5_000, stdio: ["ignore", "pipe", "ignore"],
+      cwd: RUNNER_DIR, encoding: "utf8", timeout: 5_000, stdio: ["ignore", "pipe", "ignore"],
     }), Date.now());
-    // PR-Karten (SF-7, #29): eigener Takt, unabhängig von Seitenaufrufen und Hauptschleife. Der Timer schaut alle 10 s,
-    // createPrSource fragt GitHub pro Repo trotzdem höchstens alle 60 s. Die Seite liest nur den zuletzt geholten Stand.
+    // PR-Karten (SF-7, #29): eigener Takt, unabhängig von Seitenaufrufen und Hauptschleife (PR_TICK_INTERVAL_MS).
+    // Die Seite liest nur den zuletzt geholten Stand. Das Zeitlimit beendet den gh-Prozess (run), nicht createPrSource.
     const prs = createPrSource({
       repos: () => cfg.repos, log,
       fetch: (repo) => fetchOpenPrs((args) => run(["gh", ...args], { timeoutMs: PR_FETCH_TIMEOUT_MS }), repo),
     });
     const tickPrs = () => { prs.tick().catch((e) => log("status:prs-error", { error: String(e) })); };
     tickPrs();
-    setInterval(tickPrs, 10_000);
+    setInterval(tickPrs, PR_TICK_INTERVAL_MS);
     startStatusServer({
       port: statusPort(cfg), log,
       render: async (lang) => renderStatusPage({

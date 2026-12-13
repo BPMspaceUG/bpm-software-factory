@@ -5,7 +5,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import {
-  boardUrl, createJobSource, readDevLinks, createPrSource, fetchOpenPrs, langFromUrl, parseLang, readBuildInfo, t, TRANSLATIONS, createOwnerType, DEFAULT_STATUS_PORT, inspectFactoryContainers, jobRows, readTail, RECENT_MAX_ROWS, recentRuns, renderStatusPage, STATUS_REFRESH_SECONDS, startStatusServer, statusPort,
+  boardUrl, createJobSource, formatRuntime, readDevLinks, createPrSource, fetchOpenPrs, langFromUrl, parseLang, readBuildInfo, t, TRANSLATIONS, createOwnerType, DEFAULT_STATUS_PORT, inspectFactoryContainers, jobRows, readTail, RECENT_MAX_ROWS, recentRuns, renderStatusPage, STATUS_REFRESH_SECONDS, startStatusServer, statusPort,
 } from "./status.ts";
 import type { AddressInfo } from "node:net";
 import { once } from "node:events";
@@ -31,9 +31,17 @@ test("Statusseite: nur laufende Factory-Jobs, ohne Caddy, Vorschau und Verbesser
     job("acme/blog", 4, "accept", "rework", "2026-12-11T10:30:00Z"),
   ], NOW);
   assert.deepEqual(rows, [
-    { repo: "acme/shop", issue: "12", issueUrl: "https://github.com/acme/shop/issues/12", phase: "check", mode: "new", runtime: "5 min" },
-    { repo: "acme/blog", issue: "4", issueUrl: "https://github.com/acme/blog/issues/4", phase: "accept", mode: "rework", runtime: "1 h 30 min" },
+    { repo: "acme/shop", issue: "12", issueUrl: "https://github.com/acme/shop/issues/12", phase: "check", mode: "new", runtimeMs: 5 * 60_000 },
+    { repo: "acme/blog", issue: "4", issueUrl: "https://github.com/acme/blog/issues/4", phase: "accept", mode: "rework", runtimeMs: 90 * 60_000 },
   ]);
+});
+
+test("Laufzeit: kurz und lesbar in der Sprache der Seite, EN hängt nie an deutschem Text", () => {
+  assert.equal(formatRuntime(30_000, "de"), "unter 1 min");
+  assert.equal(formatRuntime(30_000, "en"), "under 1 min");
+  assert.equal(formatRuntime(Number.NaN, "en"), "under 1 min");
+  assert.equal(formatRuntime(5 * 60_000, "de"), "5 min");
+  assert.equal(formatRuntime(90 * 60_000, "en"), "1 h 30 min");
 });
 
 test("Board-Link aus project.owner/project.number, ohne project kein Link (AK-3)", () => {
@@ -247,9 +255,9 @@ test("Kürzlich beendet: Einträge der letzten 24 h, neueste zuerst, ältere fal
     metric("2026-12-10T12:30:00Z", { issue: 4 }), // gerade noch innerhalb
   ].join("\n") + "\n";
   assert.deepEqual(recentRuns(text, NOW), [
-    { repo: "acme/blog", issue: "3", issueUrl: "https://github.com/acme/blog/issues/3", phase: "accept", mode: "rework", status: "review", duration: "1 h 30 min", endedAt: "2026-12-11 11:30 UTC" },
-    { repo: "acme/shop", issue: "2", issueUrl: "https://github.com/acme/shop/issues/2", phase: "check", mode: "retry", status: "approved", duration: "unter 1 min", endedAt: "2026-12-11 09:00 UTC" },
-    { repo: "acme/shop", issue: "4", issueUrl: "https://github.com/acme/shop/issues/4", phase: "build", mode: "new", status: "accepting", duration: "12 min", endedAt: "2026-12-10 12:30 UTC" },
+    { repo: "acme/blog", issue: "3", issueUrl: "https://github.com/acme/blog/issues/3", phase: "accept", mode: "rework", status: "review", durationMs: 5_400_000, endedAt: "2026-12-11 11:30 UTC" },
+    { repo: "acme/shop", issue: "2", issueUrl: "https://github.com/acme/shop/issues/2", phase: "check", mode: "retry", status: "approved", durationMs: 42_000, endedAt: "2026-12-11 09:00 UTC" },
+    { repo: "acme/shop", issue: "4", issueUrl: "https://github.com/acme/shop/issues/4", phase: "build", mode: "new", status: "accepting", durationMs: 754_000, endedAt: "2026-12-10 12:30 UTC" },
   ]);
 });
 
@@ -266,7 +274,7 @@ test("Kürzlich beendet: leere Datei, kaputte und unvollständige Zeilen ergeben
     '{"t":"2026-12-11T11:5', // abgeschnittene letzte Zeile
   ].join("\n");
   assert.deepEqual(recentRuns(text, NOW), [
-    { repo: "acme/shop", issue: "7", issueUrl: "https://github.com/acme/shop/issues/7", phase: "build", mode: "–", status: "accepting", duration: "–", endedAt: "2026-12-11 11:00 UTC" },
+    { repo: "acme/shop", issue: "7", issueUrl: "https://github.com/acme/shop/issues/7", phase: "build", mode: "–", status: "accepting", durationMs: null, endedAt: "2026-12-11 11:00 UTC" },
   ]);
 });
 
@@ -362,7 +370,7 @@ test("Sprache: Standard DE, ?lang=en ergibt EN, unbekannte oder fehlende Werte f
 test("Übersetzung: t(lang, key) liefert den Text der Sprache, Platzhalter werden ersetzt, jede Sprache hat alle Schlüssel", () => {
   assert.equal(t("de", "jobs.title"), "Laufende Jobs");
   assert.equal(t("en", "jobs.title"), "Running jobs");
-  assert.equal(t("en", "meta.updated", { at: "X", seconds: 10 }), "Updated: X · reloads every 10 s");
+  assert.equal(t("en", "meta.updated", { at: "X" }), "Updated: X");
   assert.deepEqual(Object.keys(TRANSLATIONS.en).sort(), Object.keys(TRANSLATIONS.de).sort());
 });
 
@@ -382,7 +390,7 @@ test("Seite: mit EN sind alle festen Texte englisch, auch Job-Tabellen, Hinweise
   const en = renderStatusPage({ jobs, board: "https://github.com/orgs/acme/projects/3", updatedAt: NOW, stale: true, recent }, { lang: "en" });
   assert.match(en, /<html lang="en">/);
   for (const text of ["<h2>Running jobs</h2>", "<h2>Recently finished</h2>", "<th>Mode</th>", "<th>Runtime</th>", "<th>Result</th>",
-    "<th>Duration</th>", "<th>Ended</th>", "Open board", "out of date", "Updated: 2026-12-11 12:00:00 UTC · reloads every 10 s",
+    "<th>Duration</th>", "<th>Ended</th>", "Open board", "out of date", "Updated: 2026-12-11 12:00:00 UTC",
     "<td>under 1 min</td>"]) assert.ok(en.includes(text), text);
   for (const de of ["Laufende", "Kürzlich", "Modus", "Laufzeit", "Ergebnis", "Dauer", "Zum Board", "nicht aktuell", "Stand:", "lädt", "unter 1 min", "unbekannt"]) {
     assert.ok(!en.includes(de), de);
@@ -439,6 +447,7 @@ test("Build-Info: ohne git (oder mit leerer Ausgabe) unbekannt statt Fehler, im 
   assert.match(en, /Version <code>unknown<\/code>/);
   assert.match(en, /Commit <code>unknown<\/code> from unknown/);
   assert.doesNotMatch(en, /unbekannt/);
+  assert.match(en, /Built 2026-12-11 12:00 UTC/);
 });
 
 test("Footer: Copyright, Version, Commit, Commit-Datum und Build-Datum, alle Werte HTML-escaped", () => {
@@ -448,7 +457,7 @@ test("Footer: Copyright, Version, Commit, Commit-Datum und Build-Datum, alle Wer
   assert.match(footer, /<img src="https:\/\/www\.bpmspace\.com\/assets\/img\/bpmspace_weblogo\.png" alt="BPMspace">/);
   assert.match(footer, /Version <code>&lt;script&gt;v&lt;\/script&gt;<\/code>/);
   assert.match(footer, /Commit <code>a&quot;b<\/code> vom 2026-12-12 07:15 UTC/);
-  assert.match(footer, /Gestartet 2026-12-11 12:00 UTC/);
+  assert.match(footer, /Gebaut 2026-12-11 12:00 UTC/);
   assert.doesNotMatch(withoutLogo(html), /<script>/);
 });
 
@@ -550,9 +559,9 @@ test("PR-Quelle: Fehler und Zeitlimit treffen nur die Karte dieses Repos, nächs
   let failShop = true;
   const logs: string[] = [];
   const source = createPrSource({
-    repos: () => ["acme/shop", "acme/blog", "acme/slow"], now: () => now, timeoutMs: 20, log: (e) => logs.push(e),
+    repos: () => ["acme/shop", "acme/blog", "acme/slow"], now: () => now, log: (e) => logs.push(e),
     fetch: async (repo) => {
-      if (repo === "acme/slow") return new Promise(() => {});
+      if (repo === "acme/slow") throw new Error("gh pr list: Zeitlimit überschritten");
       if (repo === "acme/shop" && failShop) throw new Error("gh: API rate limit exceeded");
       return [pr(7)];
     },
@@ -609,12 +618,12 @@ test("Seite: Fehler betrifft nur die Karte des Repos, Fehlertext escaped; noch n
       { repo: "acme/new", status: "pending" },
     ],
   });
-  assert.match(card(html, "acme/shop"), /GitHub nicht erreichbar/);
+  assert.match(card(html, "acme/shop"), /GitHub-Abfrage fehlgeschlagen/);
   assert.match(card(html, "acme/shop"), /&lt;script&gt;x&lt;\/script&gt; rate limit/);
-  assert.doesNotMatch(card(html, "acme/blog"), /nicht erreichbar/);
+  assert.doesNotMatch(card(html, "acme/blog"), /fehlgeschlagen/);
   assert.match(card(html, "acme/blog"), /1 offen/);
   assert.match(card(html, "acme/new"), /werden geladen/);
-  assert.doesNotMatch(card(html, "acme/new"), /offen|nicht erreichbar/);
+  assert.doesNotMatch(card(html, "acme/new"), /offen|fehlgeschlagen/);
   assert.match(html, /<td>acme\/shop<\/td>/);
 });
 
@@ -644,7 +653,7 @@ test("Seite: Karten auf Englisch", () => {
   const chips = [...card(html, "acme/shop").matchAll(/<span class="chip [\w-]+">([^<]*)<\/span>/g)].map((m) => m[1]);
   assert.deepEqual(chips, ["ready to merge", "conflict with main", "draft", "checking"]);
   assert.match(card(html, "acme/blog"), /No backlog/);
-  assert.match(card(html, "acme/err"), /GitHub not reachable/);
+  assert.match(card(html, "acme/err"), /GitHub request failed/);
   assert.match(card(html, "acme/new"), /loading/);
   assert.match(html, /Open pull requests/);
 });
@@ -657,13 +666,16 @@ test("Seite: pro PR eine Checks-Zusammenfassung; ohne Checks „keine CI-Checks 
     { ...pr(2), checks: { total: 3, passed: 2, failed: 1, running: 0 } },
     { ...pr(3), checks: { total: 4, passed: 2, failed: 0, running: 2 } },
     { ...pr(4), checks: { total: 4, passed: 1, failed: 1, running: 2 } },
-    pr(5),
+    { ...pr(5), checks: { total: 3, passed: 1, failed: 1, running: 1 } },
+    pr(6),
   ];
   const view = { jobs: [], board: null, updatedAt: NOW, stale: false, recent: [], prCards: [{ repo: "acme/shop", status: "ok" as const, prs }] };
   assert.deepEqual(checksText(card(renderStatusPage(view), "acme/shop")),
-    ["3/3 grün", "1 fehlgeschlagen", "2 laufen", "1 fehlgeschlagen · 2 laufen", "keine CI-Checks konfiguriert"]);
+    ["3/3 grün", "2/3 grün · 1 fehlgeschlagen", "2/4 grün · 2 laufen", "1/4 grün · 1 fehlgeschlagen · 2 laufen",
+      "1/3 grün · 1 fehlgeschlagen · 1 läuft", "keine CI-Checks konfiguriert"]);
   assert.deepEqual(checksText(card(renderStatusPage(view, { lang: "en" }), "acme/shop")),
-    ["3/3 passed", "1 failed", "2 running", "1 failed · 2 running", "no CI checks configured"]);
+    ["3/3 passed", "2/3 passed · 1 failed", "2/4 passed · 2 running", "1/4 passed · 1 failed · 2 running",
+      "1/3 passed · 1 failed · 1 running", "no CI checks configured"]);
   assert.match(card(renderStatusPage(view), "acme/shop"), /class="checks failed"/);
 });
 
@@ -725,6 +737,20 @@ test("PR-Quelle: Karten folgen den Repos aus der Config", async () => {
   assert.deepEqual(source.cards().map((c) => [c.repo, c.status]), [["acme/blog", "pending"], ["acme/shop", "ok"]]);
 });
 
+test("PR-Quelle: entfernte Repos werden vergessen; kommt eins zurück, wird es neu geladen statt alt angezeigt", async () => {
+  let repos = ["acme/shop", "acme/blog"];
+  const asked: string[] = [];
+  const source = createPrSource({ repos: () => repos, now: () => NOW, log: () => {}, fetch: async (repo) => { asked.push(repo); return [pr(1)]; } });
+  await source.tick();
+  repos = ["acme/blog"];
+  await source.tick();
+  assert.deepEqual(source.cards().map((c) => c.repo), ["acme/blog"]);
+  repos = ["acme/blog", "acme/shop"];
+  assert.deepEqual(source.cards().map((c) => [c.repo, c.status]), [["acme/blog", "ok"], ["acme/shop", "pending"]]);
+  await source.tick();
+  assert.deepEqual(asked, ["acme/shop", "acme/blog", "acme/shop"], "zurückgekehrtes Repo sofort neu gefragt, blog erst nach 60 s");
+});
+
 // Countdown bis zum Neuladen (SF-7, #31). Das Inline-Skript läuft hier in einer Mini-Umgebung aus Element, Takt und location.
 
 /** Führt das Inline-Skript der Seite aus. tick() lässt eine Sekunde vergehen; node zeigt den Countdown, state das Neuladen. */
@@ -757,6 +783,14 @@ test("Seite: Countdown-Element mit Text in DE und EN und 10-s-Intervall, Meta-Re
     assert.match(html, /<noscript><meta http-equiv="refresh" content="[^"]*"><\/noscript>/);
     assert.equal(html.match(/http-equiv="refresh"/g)?.length, 1);
   }
+});
+
+test("Seite: Stand-Zeile ohne Neulade-Text, ohne JavaScript steht der Hinweis in <noscript>", () => {
+  const de = page();
+  assert.match(de, /<p class="meta">Stand: [^<]*<\/p>/);
+  assert.doesNotMatch(de.replace(/<noscript>[\s\S]*?<\/noscript>/g, ""), /lädt alle/i);
+  assert.match(de, new RegExp(`<noscript><p class="meta">Lädt alle ${STATUS_REFRESH_SECONDS} s neu.</p></noscript>`));
+  assert.match(enPage(), new RegExp(`<noscript><p class="meta">Reloads every ${STATUS_REFRESH_SECONDS} s.</p></noscript>`));
 });
 
 test("Countdown: zählt jede Sekunde von 10 herunter und lädt bei 0 genau einmal neu, mit der gewählten Sprache", () => {

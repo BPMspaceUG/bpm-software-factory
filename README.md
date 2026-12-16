@@ -93,9 +93,9 @@ Steht ein Tailscale-Auth-Key als `TS_AUTHKEY=tskey-auth-...` in `/etc/software-f
 - Port 80 im Tailnet wird per `TS_SERVE_CONFIG` (`/etc/software-factory/status-serve.json`, vom Runner erzeugt) an den Statusserver weitergeleitet. Kein Docker-Socket, kein Label `software-factory=1`, der Sidecar erscheint also nicht in der Jobliste.
 - Ändern sich `statusHost` oder `statusPort`, setzt der Runner den Container neu auf. Ein neuer `statusHost` wird beim Start per `tailscale set --hostname` übernommen, der Node bleibt derselbe.
 
-**Umstieg vom alten Standard `software-factory`:** Bis SF-13 hieß der Standard-Hostname `software-factory`. Nach dem Update setzt der Runner einen bestehenden Sidecar ohne eigenen `statusHost` neu auf, und der Node übernimmt `bpm-software-factory` per `tailscale set --hostname`. Den Zustand im Volume `sf-status-ts-state` musst du dafür nicht löschen.
+**Umstieg vom alten Standard `software-factory`:** Nach dem Update setzt der Runner einen bestehenden Sidecar ohne eigenen `statusHost` neu auf, und der Node übernimmt `bpm-software-factory` per `tailscale set --hostname`. Den Zustand im Volume `sf-status-ts-state` musst du dafür nicht löschen.
 - Steht in `/etc/software-factory/config.json` noch ausdrücklich `"statusHost": "software-factory"` (z. B. aus der alten Beispiel-Config), bleibt der alte Name. Eintrag entfernen oder auf `bpm-software-factory` ändern, dann `systemctl restart software-factory`.
-- Bleibt im Tailnet ein Eintrag `software-factory` offline stehen (etwa weil der Node neu gejoint ist), ist das erwartet. Er wird nicht automatisch gelöscht; entferne ihn einmalig von Hand in der Tailscale-Admin-Konsole.
+- Bleibt im Tailnet ein Eintrag `software-factory` offline stehen (z. B. weil der Sidecar mit frischem State neu gejoint ist), ist das erwartet. Er wird nicht automatisch gelöscht; entferne ihn einmalig von Hand in der Tailscale-Admin-Konsole.
 
 ## Messen und verbessern
 

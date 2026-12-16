@@ -1,6 +1,6 @@
 # Features
 
-Nächste freie ID: SF-13
+Nächste freie ID: SF-14
 
 | ID | Feature | Status | Ordner |
 |----|---------|--------|--------|
@@ -16,3 +16,4 @@ Nächste freie ID: SF-13
 | SF-10 | Externe Links in neuem Tab | Planned | features/SF-10-external-links-new-tab/ |
 | SF-11 | Countdown oben, Reload-Button | Planned | features/SF-11-countdown-top-and-reload-button/ |
 | SF-12 | Kacheln einklappen und Rahmenfarbe für viele Repos | Planned | features/SF-12-pr-card-collapse-and-action-border/ |
+| SF-13 | Sidecar-Tailnet-Hostname an bpm-Konvention anpassen | Planned | features/SF-13-sidecar-hostname-bpm-prefix/ |

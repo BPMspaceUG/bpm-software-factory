@@ -10,7 +10,7 @@ import { type Log, statusPort } from "./status.ts";
 export const serveConfig = (statusPort: number) => ({ TCP: { "80": { TCPForward: `127.0.0.1:${statusPort}` } } });
 
 /** Standard-Hostname im Tailnet. Muss im Tailnet eindeutig sein: nur für den Einzelbetrieb, jede weitere Factory braucht einen eigenen Wert. */
-export const DEFAULT_STATUS_HOST = "software-factory";
+export const DEFAULT_STATUS_HOST = "bpm-software-factory";
 export const statusHost = (cfg: { statusHost?: string }) => cfg.statusHost || DEFAULT_STATUS_HOST;
 
 export const SIDECAR_NAME = "sf-status-ts";

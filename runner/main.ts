@@ -41,7 +41,7 @@ export type Config = {
   preview?: { host: string; domain?: string; password?: string; max?: number; memory?: string };
   /** Port der Statusseite, nur an 127.0.0.1 gebunden. Standard: 3900 (außerhalb der Vorschau-Ports 4000+Slot) */
   statusPort?: number;
-  /** Hostname der Statusseite im Tailnet (eigener Tailscale-Node, nur mit TS_AUTHKEY in secrets.env). Standard: software-factory.
+  /** Hostname der Statusseite im Tailnet (eigener Tailscale-Node, nur mit TS_AUTHKEY in secrets.env). Standard: bpm-software-factory.
    *  Muss im Tailnet eindeutig sein: Der Standard gilt nur für den Einzelbetrieb, jede weitere Factory braucht einen eigenen Wert. */
   statusHost?: string;
 };

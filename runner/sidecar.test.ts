@@ -12,9 +12,9 @@ test("Serve-Konfiguration: Port 80 im Tailnet geht an den lokalen Statusserver, 
   assert.equal(JSON.stringify(serveConfig(3900)).includes("Funnel"), false);
 });
 
-test("statusHost: Standard software-factory, sonst Wert aus der Config", () => {
-  assert.equal(DEFAULT_STATUS_HOST, "software-factory");
-  assert.equal(statusHost({}), "software-factory");
+test("statusHost: Standard bpm-software-factory, sonst Wert aus der Config", () => {
+  assert.equal(DEFAULT_STATUS_HOST, "bpm-software-factory");
+  assert.equal(statusHost({}), "bpm-software-factory");
   assert.equal(statusHost({ statusHost: "factory-2" }), "factory-2");
 });
 
@@ -38,7 +38,7 @@ test("Container-Argumente: Hostname, persistenter State, Serve-Konfiguration, Au
 });
 
 test("Container-Argumente: kein Docker-Socket, kein Job-Label, keine Rechte-Erweiterung", () => {
-  const args = sidecarRunArgs({ host: "software-factory", serveFile: "/x.json" }).join(" ");
+  const args = sidecarRunArgs({ host: "bpm-software-factory", serveFile: "/x.json" }).join(" ");
   assert.equal(args.includes("docker.sock"), false);
   assert.equal(args.includes("software-factory=1"), false);
   assert.equal(args.includes("--label"), false);

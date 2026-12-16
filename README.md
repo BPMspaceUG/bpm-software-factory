@@ -86,12 +86,16 @@ Der Port kommt aus `statusPort` in der Config (Standard `3900`, nicht im Bereich
 
 Steht ein Tailscale-Auth-Key als `TS_AUTHKEY=tskey-auth-...` in `/etc/software-factory/secrets.env`, startet der Runner den Container `sf-status-ts` (Image `tailscale/tailscale`). Er meldet sich als eigener Node mit dem Hostnamen aus `statusHost` im Tailnet an. Die Statusseite ist dann ohne Login unter `http://<statusHost>.<tailnet>.ts.net/` erreichbar (MagicDNS muss im Tailnet an sein), aber nur im Tailnet, ohne Funnel. Ohne `TS_AUTHKEY` schreibt der Runner `status:tailscale-skipped` ins Log und arbeitet normal weiter.
 
-> **Pflicht:** `statusHost` muss im Tailnet **eindeutig** sein. Der Standard `software-factory` gilt nur für den Einzelbetrieb. Jede weitere Factory-Instanz braucht einen eigenen Wert, z. B. `software-factory-2`.
+> **Pflicht:** `statusHost` muss im Tailnet **eindeutig** sein. Der Standard `bpm-software-factory` gilt nur für den Einzelbetrieb. Jede weitere Factory-Instanz braucht einen eigenen Wert, z. B. `bpm-software-factory-2`.
 
 - Der Key wird nur für den ersten Join gebraucht. Der Zustand des Nodes liegt im Volume `sf-status-ts-state` und überlebt Neustarts. Ein Einmal-Key reicht, am besten mit Tag und ohne Ablauf des Nodes.
 - Der Sidecar nutzt Userspace-Tailscale im Host-Netz: Er erreicht so `127.0.0.1:<statusPort>`, legt aber kein Netz-Interface an, ändert weder Routen noch DNS und nimmt einen zufälligen UDP-Port. Ein schon laufendes `tailscaled` auf dem Server bleibt unberührt. Port 80 gibt es nur im Tailnet, nicht am Server.
 - Port 80 im Tailnet wird per `TS_SERVE_CONFIG` (`/etc/software-factory/status-serve.json`, vom Runner erzeugt) an den Statusserver weitergeleitet. Kein Docker-Socket, kein Label `software-factory=1`, der Sidecar erscheint also nicht in der Jobliste.
 - Ändern sich `statusHost` oder `statusPort`, setzt der Runner den Container neu auf. Ein neuer `statusHost` wird beim Start per `tailscale set --hostname` übernommen, der Node bleibt derselbe.
+
+**Umstieg vom alten Standard `software-factory`:** Nach dem Update setzt der Runner einen bestehenden Sidecar ohne eigenen `statusHost` neu auf, und der Node übernimmt `bpm-software-factory` per `tailscale set --hostname`. Den Zustand im Volume `sf-status-ts-state` musst du dafür nicht löschen.
+- Steht in `/etc/software-factory/config.json` noch ausdrücklich `"statusHost": "software-factory"` (z. B. aus der alten Beispiel-Config), bleibt der alte Name. Eintrag entfernen oder auf `bpm-software-factory` ändern, dann `systemctl restart software-factory`.
+- Bleibt im Tailnet ein Eintrag `software-factory` offline stehen (z. B. weil der Sidecar mit frischem State neu gejoint ist), ist das erwartet. Er wird nicht automatisch gelöscht; entferne ihn einmalig von Hand in der Tailscale-Admin-Konsole.
 
 ## Messen und verbessern
 

@@ -1,0 +1,1 @@
+@/tmp/claude-1000/-home-rootmessages/a39a7f55-e78b-49b3-964f-27e6a13114f8/scratchpad/SF-14-spec.md

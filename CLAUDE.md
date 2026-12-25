@@ -11,13 +11,13 @@ The **Software Factory**: a service on a Linux server that turns GitHub issues l
 - **Runner** (`runner/main.ts`): polls issues, starts one job container per phase, sets labels and the board column. Writes no code itself. `runner/status.ts` and `runner/sidecar.ts` serve the status page.
 - **Labels / status**: one `factory:<status>` label per issue (`new`, `checking`, `question`, `rejected`, `approved`, `working`, `accepting`, `review`, `done`, `failed`), mirrored on the project board. Defined in `STATUS` in `runner/main.ts`.
 - **Job image** (`image/`): `Dockerfile`, `entrypoint.sh` and the in-container tools `image/bin/factory-report`, `factory-verify`, `factory-screenshot`.
-- **PR flow**: the build phase works on branch `factory/<issue>`, opens a draft PR with `Closes #<issue>` and marks it ready after `factory-verify`.
+- **PR flow**: the build phase works on branch `factory/<issue>`, runs `factory-verify` and opens a PR with `Closes #<issue>` (the Pocock workflow opens it as a draft and marks it ready after `factory-verify`).
 - **Review stack**: Prüfung (check spec, write hidden test scenarios) → Bau (build) → Abnahme (independent acceptance agent tests the PR) → human review.
 - **Workflows** (`workflows/starter-kit/`, `workflows/pocock/`) define how a job develops; `playbooks/factory.md` holds the fixed rules for every run.
 
 ## Run and test a change
 
-The checks the Factory runs are defined in `.factory/setup.json`:
+The checks the Factory runs are defined in `.factory/setup.json` (source of truth; the copy below can lag behind):
 
 ```bash
 # unit tests (Node's built-in runner, runs .ts directly)
@@ -31,8 +31,7 @@ Server install is `./setup.sh`; the runner runs as the systemd unit in `deploy/s
 
 ## Constraints
 
-- **Robert merges. Agents never merge**: no `gh pr merge`, no auto-merge, no push to `main`.
-- Never edit an issue body; the issue is the spec.
+- **Robert (repo owner) merges into the default branch. Agents never merge there**: no `gh pr merge`, no auto-merge, no push to `main`. Merging ticket branches into a `factory/<issue>` integration branch is fine.
 
 ## Docs
 

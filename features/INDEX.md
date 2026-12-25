@@ -1,6 +1,6 @@
 # Features
 
-Nächste freie ID: SF-15
+Nächste freie ID: SF-16
 
 | ID | Feature | Status | Ordner |
 |----|---------|--------|--------|
@@ -18,3 +18,4 @@ Nächste freie ID: SF-15
 | SF-12 | Kacheln einklappen und Rahmenfarbe für viele Repos | Planned | features/SF-12-pr-card-collapse-and-action-border/ |
 | SF-13 | Sidecar-Tailnet-Hostname an bpm-Konvention anpassen | Planned | features/SF-13-sidecar-hostname-bpm-prefix/ |
 | SF-14 | Kacheln nach Orga gruppiert mit Kürzel, Badge statt Zähler-Text, Orga-Filter | Planned | features/SF-14-pr-card-orga-grouping-and-filter/ |
+| SF-15 | Self-hosted GitHub Actions Runner für ICO-Repos | Planned | features/SF-15-ico-self-hosted-runner/ |

@@ -57,6 +57,8 @@ const DE = {
   "prs.error": "GitHub-Abfrage fehlgeschlagen, nächster Versuch in Kürze.",
   "prs.pending": "PRs werden geladen …",
   "orga.empty": "Noch keine Repos.",
+  "orga.filter": "Orga-Filter",
+  "orga.all": "Alle",
   "chip.ready": "bereit zu mergen",
   "chip.conflict": "Konflikt mit main",
   "chip.draft": "Entwurf",
@@ -109,6 +111,8 @@ export const TRANSLATIONS: Record<Lang, Record<TextKey, string>> = {
     "prs.error": "GitHub request failed, retrying shortly.",
     "prs.pending": "PRs are loading …",
     "orga.empty": "No repos yet.",
+    "orga.filter": "Organisation filter",
+    "orga.all": "All",
     "chip.ready": "ready to merge",
     "chip.conflict": "conflict with main",
     "chip.draft": "draft",
@@ -595,6 +599,18 @@ export function orgaRows(cards: readonly RepoPrCard[]): OrgaRow[] {
   return [...rows.values()];
 }
 
+/** Orga-Filter aus einem Parameterwert (`?orga=`, SF-14.3): ein Schlüssel aus ORGA_ROWS ohne Rücksicht auf
+ *  Groß-/Kleinschreibung, alles andere ergibt null = alle Reihen (AK-11, analog zu parseLang). */
+export function parseOrgaFilter(value: unknown): string | null {
+  const v = typeof value === "string" ? value.toLowerCase() : "";
+  return ORGA_ROWS.includes(v) ? v : null;
+}
+
+/** Orga-Filter aus der Request-URL (Pfad mit Query). Wirft nie. */
+export function orgaFilterFromUrl(url: string | undefined): string | null {
+  try { return parseOrgaFilter(new URL(url ?? "/", "http://x").searchParams.get("orga")); } catch { return null; }
+}
+
 function prCard(lang: Lang, c: RepoPrCard, devLinks: Record<string, string>): string {
   // SF-14 AK-5/AK-6: nur bei „ok“ ein Badge mit der nackten Zahl (auch 0); „N offen“ bleibt als Tooltip/Screenreader-Text.
   const count = c.status === "ok" ? escapeHtml(t(lang, "prs.open", { count: c.prs.length })) : "";
@@ -616,9 +632,9 @@ function prCard(lang: Lang, c: RepoPrCard, devLinks: Record<string, string>): st
   return `<article class="pr-card ${c.status}" data-repo="${escapeHtml(c.repo)}">${head}\n${body}\n</article>`;
 }
 
-function prSection(lang: Lang, cards: RepoPrCard[] | undefined, devLinks: Record<string, string> = {}): string {
+function prSection(lang: Lang, cards: RepoPrCard[] | undefined, devLinks: Record<string, string>, orga: string | null): string {
   if (!cards) return "";
-  const rows = orgaRows(cards).map((r) => {
+  const rows = orgaRows(cards).filter((r) => !orga || r.key === orga).map((r) => {
     const body = r.cards.length
       ? `<div class="pr-cards">\n${r.cards.map((c) => prCard(lang, c, devLinks)).join("\n")}\n</div>`
       : `<p class="empty">${escapeHtml(t(lang, "orga.empty"))}</p>`;
@@ -630,20 +646,27 @@ function prSection(lang: Lang, cards: RepoPrCard[] | undefined, devLinks: Record
 /** Logo von bpmspace.com, wie im Taildash-Vertrag (bpm-taildash src/Layout.php). */
 export const BPMSPACE_LOGO = "https://www.bpmspace.com/assets/img/bpmspace_weblogo.png";
 
-/** EN/DE-Umschalter wie Lang::switcher() in bpm-taildash: Links auf dieselbe Seite mit `?lang=`, aktive Sprache markiert. */
-function langSwitcher(lang: Lang): string {
+/** Query der Seite mit Sprache und Orga-Filter (SF-14.3), z. B. `?lang=en&orga=bpm`; ohne beides leer. Nicht escaped. */
+function pageQuery(lang: Lang | undefined, orga: string | null): string {
+  const q = [lang && `lang=${lang}`, orga && `orga=${orga}`].filter(Boolean).join("&");
+  return q ? `?${q}` : "";
+}
+
+/** EN/DE-Umschalter wie Lang::switcher() in bpm-taildash: Links auf dieselbe Seite mit `?lang=`, aktive Sprache markiert;
+ *  ein gewählter Orga-Filter bleibt erhalten. */
+function langSwitcher(lang: Lang, orga: string | null): string {
   const names: Record<Lang, string> = { en: "English", de: "Deutsch" };
   const links = LANGS.map((l) =>
-    `<a href="?lang=${l}" lang="${l}" hreflang="${l}" title="${names[l]}"${l === lang ? ` aria-current="true"` : ""}>${l.toUpperCase()}</a>`);
+    `<a href="${escapeHtml(pageQuery(l, orga))}" lang="${l}" hreflang="${l}" title="${names[l]}"${l === lang ? ` aria-current="true"` : ""}>${l.toUpperCase()}</a>`);
   return `<div class="langs" role="group" aria-label="${escapeHtml(t(lang, "lang.group"))}">${links.join("")}</div>`;
 }
 
 /** Header nach Layout::header() aus bpm-taildash, ohne Navigation und Viewer-Anzeige. */
-function siteHeader(lang: Lang): string {
+function siteHeader(lang: Lang, orga: string | null): string {
   return `<header class="site-header">`
     + `<a href="?lang=${lang}"><img src="${BPMSPACE_LOGO}" alt="BPMspace"></a>`
     + `<h1>${escapeHtml(t(lang, "header.title"))}</h1>`
-    + langSwitcher(lang)
+    + langSwitcher(lang, orga)
     + `</header>`;
 }
 
@@ -676,17 +699,28 @@ function siteFooter(lang: Lang, build: BuildInfo | undefined): string {
     + `</footer>`;
 }
 
+/** Orga-Filter (SF-14.3) in der Leiste von „Jetzt neu laden“: echte Links „Alle“ und je fester Orga-Reihe, mit der
+ *  angezeigten Sprache; der aktive trägt aria-current. Ohne JavaScript sichtbar, gefiltert wird serverseitig. */
+function orgaFilter(lang: Lang, orga: string | null): string {
+  const link = (key: string | null, label: string) =>
+    `<a href="${escapeHtml(pageQuery(lang, key))}"${key === orga ? ` aria-current="true"` : ""}>${escapeHtml(label)}</a>`;
+  const links = [link(null, t(lang, "orga.all")), ...ORGA_ROWS.map((k) => link(k, k.toUpperCase()))];
+  return `<nav class="orga-filter" aria-label="${escapeHtml(t(lang, "orga.filter"))}">${links.join("")}</nav>\n`;
+}
+
 /** Sichtbarer Countdown bis zum Neuladen (#31), direkt unter dem Header (SF-11). Ohne JavaScript bleibt er verborgen, dann steht in derselben Leiste ein <noscript>-Hinweis
  *  und der Meta-Refresh in <noscript> lädt neu; mit JavaScript ist der Meta-Refresh wirkungslos, also lädt nur das Skript neu (kein doppeltes Neuladen).
- *  Ziel wie beim Meta-Refresh: mit gewählter Sprache `?lang=…`, sonst dieselbe URL. Die Seite hat keine CSP, Inline-Skript läuft.
+ *  Ziel wie beim Meta-Refresh: mit gewählter Sprache und/oder Orga-Filter `?lang=…&orga=…`, sonst dieselbe URL. Die Seite hat keine CSP, Inline-Skript läuft.
  *  Daneben der Button „Jetzt neu laden“ (SF-11.2): lädt sofort zum selben Ziel neu; ohne JavaScript bleibt er wie der Countdown verborgen. */
-function refreshCountdown(lang: Lang, chosen: Lang | undefined): string {
-  const url = chosen ? ` data-url="?lang=${chosen}"` : "";
+function refreshCountdown(lang: Lang, chosen: Lang | undefined, orga: string | null): string {
+  const target = pageQuery(chosen, orga);
+  const url = target ? ` data-url="${escapeHtml(target)}"` : "";
   return `<div class="refresh-bar">\n`
     + `<p id="refresh-countdown" class="meta" hidden data-seconds="${STATUS_REFRESH_SECONDS}" data-text="${escapeHtml(t(lang, "refresh.countdown"))}"${url}>`
     + `${escapeHtml(t(lang, "refresh.countdown", { seconds: STATUS_REFRESH_SECONDS }))}</p>\n`
     + `<button type="button" id="refresh-now" class="refresh-now" hidden>${escapeHtml(t(lang, "refresh.now"))}</button>\n`
     + `<noscript><p class="meta">${escapeHtml(t(lang, "refresh.noscript", { seconds: STATUS_REFRESH_SECONDS }))}</p></noscript>\n`
+    + orgaFilter(lang, orga)
     + `</div>\n`
     + `<script id="refresh-countdown-script">(function () {
   var el = document.getElementById("refresh-countdown");
@@ -708,15 +742,18 @@ function refreshCountdown(lang: Lang, chosen: Lang | undefined): string {
 }
 
 /** Optionen der Seite. lang: ohne Angabe DE, der Meta-Refresh lädt dann einfach dieselbe URL neu.
- *  build: aus readBuildInfo, ohne Angabe zeigt der Footer überall „unbekannt“. */
-export type PageOptions = { lang?: Lang; build?: BuildInfo };
+ *  build: aus readBuildInfo, ohne Angabe zeigt der Footer überall „unbekannt“.
+ *  orga: Orga-Filter aus parseOrgaFilter (SF-14.3), zeigt nur diese PR-Reihe; null/ohne Angabe = alle Reihen. */
+export type PageOptions = { lang?: Lang; build?: BuildInfo; orga?: string | null };
 
 export function renderStatusPage(view: StatusView, opts: PageOptions = {}): string {
   const lang = opts.lang ?? DEFAULT_LANG;
   const updated = view.updatedAt === null ? t(lang, "meta.never") : utc(view.updatedAt, true);
   const notice = view.stale ? `<p class="stale">${escapeHtml(t(lang, "stale.notice"))}</p>` : "";
   const board = view.board ? `<p><a href="${escapeHtml(view.board)}"${NEW_TAB}>${escapeHtml(t(lang, "board.link"))}</a></p>` : "";
-  const refresh = opts.lang ? `${STATUS_REFRESH_SECONDS}; url=?lang=${opts.lang}` : String(STATUS_REFRESH_SECONDS);
+  const orga = opts.orga ?? null;
+  const target = pageQuery(opts.lang, orga);
+  const refresh = target ? `${STATUS_REFRESH_SECONDS}; url=${escapeHtml(target)}` : String(STATUS_REFRESH_SECONDS);
   return `<!doctype html>
 <html lang="${lang}">
 <head>
@@ -764,6 +801,11 @@ th, td { text-align: left; padding: .3rem .8rem; border-bottom: 1px solid var(--
 .refresh-bar { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1rem; margin: 1rem 0; }
 .refresh-bar .meta { margin: 0; }
 .refresh-now { font: inherit; font-size: .8rem; padding: .2rem .6rem; color: var(--ink); background: var(--surface-2); border: 1px solid var(--ink-dim); border-radius: 4px; cursor: pointer; }
+.orga-filter { display: inline-flex; border: 1px solid var(--line); border-radius: 4px; overflow: hidden; }
+.orga-filter a { padding: .2rem .55rem; color: var(--ink-dim); font-size: .8rem; font-weight: 600; text-decoration: none; }
+.orga-filter a + a { border-left: 1px solid var(--line); }
+.orga-filter a:hover { color: var(--ink); background: var(--surface-2); }
+.orga-filter a[aria-current="true"] { color: var(--bg); background: var(--accent); }
 .orga-row + .orga-row { margin-top: 1.5rem; }
 .orga-heading { margin: 0 0 .6rem; font-family: 'Big Shoulders Display', system-ui, sans-serif; font-size: 1.1rem; font-weight: 800; letter-spacing: .06em; color: var(--ink-dim); }
 .pr-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 22rem), 1fr)); gap: 1rem; }
@@ -792,11 +834,11 @@ th, td { text-align: left; padding: .3rem .8rem; border-bottom: 1px solid var(--
 </style>
 </head>
 <body>
-${siteHeader(lang)}
-${refreshCountdown(lang, opts.lang)}
+${siteHeader(lang, orga)}
+${refreshCountdown(lang, opts.lang, orga)}
 ${board}
 ${notice}
-${prSection(lang, view.prCards, view.devLinks)}
+${prSection(lang, view.prCards, view.devLinks ?? {}, orga)}
 ${jobsSection(lang, view.jobs)}
 ${recentSection(lang, view.recent)}
 <p class="meta">${escapeHtml(t(lang, "meta.updated", { at: updated }))}</p>
@@ -891,10 +933,11 @@ export function createRunnerSource(opts: {
 
 export type Log = (event: string, data?: Record<string, unknown>) => void;
 
-/** Startet den Statusserver, nur an 127.0.0.1. render bekommt die Sprache aus `?lang=` (Standard DE).
+/** Startet den Statusserver, nur an 127.0.0.1. render bekommt die Sprache aus `?lang=` (Standard DE) und den
+ *  Orga-Filter aus `?orga=` (null = alle Reihen).
  *  RUNNER_JSON_PATH liefert den Runner-Zustand als JSON (ohne runner: not-configured), alle anderen Pfade die Seite.
  *  Blockiert nicht und wirft nicht: Fehler (z. B. Port belegt) werden geloggt, der Runner arbeitet weiter. */
-export function startStatusServer(opts: { port: number; render: (lang: Lang) => Promise<string>; log: Log; runner?: () => Promise<RunnerStatus> }): Server {
+export function startStatusServer(opts: { port: number; render: (lang: Lang, orga: string | null) => Promise<string>; log: Log; runner?: () => Promise<RunnerStatus> }): Server {
   const server = createServer((req, res) => {
     if (req.method !== "GET" && req.method !== "HEAD") { res.writeHead(405).end(); return; }
     if ((req.url ?? "/").split("?")[0] === RUNNER_JSON_PATH) {
@@ -904,7 +947,7 @@ export function startStatusServer(opts: { port: number; render: (lang: Lang) => 
         res.writeHead(200, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" }).end(JSON.stringify(status)));
       return;
     }
-    opts.render(langFromUrl(req.url)).then(
+    opts.render(langFromUrl(req.url), orgaFilterFromUrl(req.url)).then(
       (html) => res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" }).end(html),
       (e) => {
         opts.log("status:render-error", { error: String(e) });

@@ -5,7 +5,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import {
-  boardUrl, ORGA_ABBR, orgaOf, orgaRows, ORGA_ROWS, repoLabel, createJobSource, formatRuntime, readDevLinks, createPrSource, fetchOpenPrs, langFromUrl, parseLang, readBuildInfo, t, TRANSLATIONS, createOwnerType, DEFAULT_STATUS_PORT, inspectFactoryContainers, jobRows, readTail, RECENT_MAX_ROWS, recentRuns, renderStatusPage, STATUS_REFRESH_SECONDS, startStatusServer, statusPort, createRunnerSource, fetchOrgRunner, RunnerNotFoundError,
+  boardUrl, ORGA_ABBR, orgaOf, orgaRows, ORGA_ROWS, repoLabel, createJobSource, formatRuntime, readDevLinks, createPrSource, fetchOpenPrs, langFromUrl, parseLang, orgaFilterFromUrl, parseOrgaFilter, readBuildInfo, t, TRANSLATIONS, createOwnerType, DEFAULT_STATUS_PORT, inspectFactoryContainers, jobRows, readTail, RECENT_MAX_ROWS, recentRuns, renderStatusPage, STATUS_REFRESH_SECONDS, startStatusServer, statusPort, createRunnerSource, fetchOrgRunner, RunnerNotFoundError,
 } from "./status.ts";
 import type { AddressInfo } from "node:net";
 import { once } from "node:events";
@@ -879,13 +879,13 @@ test("Seite: Meta-Refresh und <noscript>-Hinweis nennen 30 s, DE/EN, mit und ohn
 
 test("Seite: Button „Jetzt neu laden“/„Reload now“ steht im selben Container direkt hinter dem Countdown (AK-3)", () => {
   for (const [html, label] of [[page(), "Jetzt neu laden"], [enPage(), "Reload now"]]) {
-    assert.match(bodyOf(html), new RegExp(`<div class="refresh-bar">\\s*<p id="refresh-countdown"[^>]*>[^<]*</p>\\s*<button type="button" id="refresh-now"[^>]*>${label}</button>\\s*<noscript>[\\s\\S]*?</noscript>\\s*</div>`));
+    assert.match(bodyOf(html), new RegExp(`<div class="refresh-bar">\\s*<p id="refresh-countdown"[^>]*>[^<]*</p>\\s*<button type="button" id="refresh-now"[^>]*>${label}</button>\\s*<noscript>[\\s\\S]*?</noscript>\\s*<nav class="orga-filter"[\\s\\S]*?</nav>\\s*</div>`));
   }
 });
 
 test("Seite: ohne JavaScript steht der <noscript>-Hinweis in der Countdown-Leiste statt darunter (keine leere Leiste)", () => {
   for (const [html, hint] of [[page(), "Lädt alle 30 s neu."], [enPage(), "Reloads every 30 s."]]) {
-    assert.match(bodyOf(html), new RegExp(`<div class="refresh-bar">[\\s\\S]*?<noscript><p class="meta">${hint}</p></noscript>\\s*</div>`));
+    assert.match(bodyOf(html), new RegExp(`<div class="refresh-bar">[\\s\\S]*?<noscript><p class="meta">${hint}</p></noscript>\\s*<nav class="orga-filter"[\\s\\S]*?</nav>\\s*</div>`));
   }
 });
 
@@ -1043,7 +1043,7 @@ test("Seite: externe Links (Issue, PR, Board, DEV) öffnen in neuem Tab, Sprachu
   }
   assert.equal(links.filter((a) => a.includes("issues/12")).length, 2, "Issue-Link in beiden Job-Tabellen");
   for (const a of external) assert.ok(a.includes(blank), `ohne neuen Tab: ${a}`);
-  assert.equal(internal.length, 3, "EN, DE und Logo");
+  assert.equal(internal.length, 7, "EN, DE, Logo und die Orga-Filter Alle/ICO/MITSM/BPM (SF-14.3)");
   for (const a of internal) assert.doesNotMatch(a, /target=/, `intern im selben Tab: ${a}`);
 });
 
@@ -1356,4 +1356,100 @@ test("Seite: ohne prCards kein PR-Abschnitt und keine Orga-Reihen", () => {
   const html = bodyOf(page());
   assert.doesNotMatch(html, /class="orga-row"/);
   assert.doesNotMatch(html, /Offene Pull Requests/);
+});
+
+// Orga-Filter per ?orga= (SF-14.3, #67).
+
+test("parseOrgaFilter: ico/mitsm/bpm in beliebiger Schreibweise, sonst null = alle (AK-10, AK-11)", () => {
+  assert.equal(parseOrgaFilter("bpm"), "bpm");
+  assert.equal(parseOrgaFilter("ICO"), "ico");
+  assert.equal(parseOrgaFilter("MitSM"), "mitsm");
+  for (const v of ["", "acme", "BPMspaceUG", " bpm", "bpm,ico", null, undefined, 3, ["bpm"]]) assert.equal(parseOrgaFilter(v), null, String(v));
+});
+
+test("orgaFilterFromUrl: liest ?orga= aus der Request-URL, wirft nie", () => {
+  assert.equal(orgaFilterFromUrl("/?orga=Bpm&lang=en"), "bpm");
+  assert.equal(orgaFilterFromUrl("/?lang=en&orga=mitsm"), "mitsm");
+  assert.equal(orgaFilterFromUrl("/?orga=xx"), null);
+  assert.equal(orgaFilterFromUrl("/"), null);
+  assert.equal(orgaFilterFromUrl(undefined), null);
+  assert.equal(orgaFilterFromUrl("//%%"), null);
+});
+
+test("Server: übergibt den Orga-Filter aus ?orga= an render, ungültig oder fehlend ergibt null", async () => {
+  const server = startStatusServer({ port: 0, render: async (lang, orga) => `${lang}:${orga}`, log: () => {} });
+  await once(server, "listening");
+  const { port } = server.address() as AddressInfo;
+  const get = async (q: string) => (await fetch(`http://127.0.0.1:${port}/${q}`)).text();
+  try {
+    assert.equal(await get("?orga=BPM&lang=en"), "en:bpm");
+    assert.equal(await get("?orga=acme"), "de:null");
+    assert.equal(await get(""), "de:null");
+  } finally {
+    server.close();
+  }
+});
+
+const filterCards = [okCard("BPMspaceUG/a"), okCard("International-Certification-Org/b"), okCard("acme/shop")];
+const filterView = { jobs: [], board: null, updatedAt: NOW, stale: false, recent: [], prCards: filterCards };
+const orgaKeys = (html: string) => [...html.matchAll(/<section class="orga-row" data-orga="([^"]*)">/g)].map((m) => m[1]);
+
+test("Seite: Orga-Filter zeigt nur die gewählte Reihe, ohne Filter alle Reihen (AK-9, AK-10)", () => {
+  assert.deepEqual(orgaKeys(renderStatusPage(filterView)), ["ico", "mitsm", "bpm", "acme"]);
+  assert.deepEqual(orgaKeys(renderStatusPage(filterView, { orga: "bpm" })), ["bpm"]);
+  assert.deepEqual(orgaKeys(renderStatusPage(filterView, { orga: "ico" })), ["ico"]);
+  assert.deepEqual(orgaKeys(renderStatusPage(filterView, { orga: null })), ["ico", "mitsm", "bpm", "acme"]);
+});
+
+test("Seite: ?orga=mitsm ohne MITSM-Repos zeigt die MITSM-Reihe mit „Noch keine Repos“ (EC-2)", () => {
+  const html = renderStatusPage(filterView, { orga: "mitsm" });
+  assert.deepEqual(orgaKeys(html), ["mitsm"]);
+  assert.match(orgaRowHtml(html, "mitsm"), /<p class="empty">Noch keine Repos\.<\/p>/);
+});
+
+test("Seite: Orga-Filter lässt Laufende Jobs und Kürzlich beendet ungefiltert", () => {
+  const jobs = [{ repo: "acme/shop", issue: "1", issueUrl: null, phase: "build", mode: "auto", runtimeMs: 0 }];
+  const recent = [{ repo: "acme/shop", issue: "2", issueUrl: null, phase: "build", mode: "auto", status: "done", durationMs: 0, endedAt: "z" }];
+  const html = renderStatusPage({ ...filterView, jobs, recent }, { orga: "bpm" });
+  assert.equal(bodyOf(html).match(/<td>acme\/shop<\/td>/g)?.length, 2);
+});
+
+const filterBar = (html: string) => html.match(/<nav class="orga-filter"[^>]*>[\s\S]*?<\/nav>/)?.[0] ?? "";
+const filterLinks = (html: string) =>
+  [...filterBar(html).matchAll(/<a href="([^"]*)"( aria-current="true")?>([^<]*)<\/a>/g)].map((m) => [m[3], m[1], !!m[2]]);
+
+test("Seite: Filter-Links Alle/ICO/MITSM/BPM in der Leiste von „Jetzt neu laden“, ohne Filter „Alle“ aktiv (AK-9, AK-12)", () => {
+  const html = bodyOf(renderStatusPage(filterView));
+  assert.match(html, /<div class="refresh-bar">(?:(?!<\/div>)[\s\S])*?<button type="button" id="refresh-now"(?:(?!<\/div>)[\s\S])*?<nav class="orga-filter"/);
+  assert.match(filterBar(html), /<nav class="orga-filter" aria-label="Orga-Filter">/);
+  assert.doesNotMatch(filterBar(html), /hidden/, "ohne JavaScript sichtbar");
+  assert.deepEqual(filterLinks(html), [
+    ["Alle", "?lang=de", true], ["ICO", "?lang=de&amp;orga=ico", false], ["MITSM", "?lang=de&amp;orga=mitsm", false], ["BPM", "?lang=de&amp;orga=bpm", false],
+  ]);
+  assert.equal(filterLinks(renderStatusPage(filterView, { lang: "en" }))[0][0], "All");
+  assert.match(filterBar(renderStatusPage(filterView, { lang: "en" })), /aria-label="Organisation filter"/);
+});
+
+test("Seite: mit ?orga= ist nur dessen Link aktiv, Links behalten die gewählte Sprache, keine Links für Zusatz-Orgas (AK-10)", () => {
+  assert.deepEqual(filterLinks(renderStatusPage(filterView, { lang: "en", orga: "mitsm" })), [
+    ["All", "?lang=en", false], ["ICO", "?lang=en&amp;orga=ico", false], ["MITSM", "?lang=en&amp;orga=mitsm", true], ["BPM", "?lang=en&amp;orga=bpm", false],
+  ]);
+});
+
+test("Seite: Sprachumschalter, Meta-Refresh, Countdown und „Jetzt neu laden“ behalten den gewählten Filter", () => {
+  const html = renderStatusPage(filterView, { lang: "en", orga: "bpm" });
+  assert.ok(html.includes(`<a href="?lang=de&amp;orga=bpm" lang="de"`), "Sprachumschalter");
+  assert.ok(html.includes(`<noscript><meta http-equiv="refresh" content="30; url=?lang=en&amp;orga=bpm"></noscript>`), "Meta-Refresh");
+  const run = runCountdown(html);
+  run.button.click?.();
+  assert.equal(decodeAttr(run.state.goneTo ?? ""), "?lang=en&orga=bpm", "Button");
+  const timed = runCountdown(html);
+  for (let i = 0; i < STATUS_REFRESH_SECONDS; i++) timed.tick();
+  assert.equal(decodeAttr(timed.state.goneTo ?? ""), "?lang=en&orga=bpm", "Countdown");
+  // Filter ohne gewählte Sprache: Ziel nur ?orga=…
+  const noLang = renderStatusPage(filterView, { orga: "ico" });
+  assert.ok(noLang.includes(`content="30; url=?orga=ico"`));
+  const r = runCountdown(noLang); r.button.click?.();
+  assert.equal(r.state.goneTo, "?orga=ico");
+  assert.ok(noLang.includes(`<a href="?lang=en&amp;orga=ico" lang="en"`));
 });

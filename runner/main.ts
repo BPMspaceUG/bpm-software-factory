@@ -55,7 +55,7 @@ export type Config = {
   selfHostedRunner?: SelfHostedRunnerConfig;
 };
 
-type Comment = { author: { login: string } | null; body: string; createdAt: string };
+type Comment = { author: { login: string } | null; body: string; createdAt: string; url?: string };
 type Issue = { number: number; title: string; body: string; url: string; labels: { name: string }[]; comments: Comment[]; parent?: { number: number } | null };
 type Container = { name: string; repo: string; issue: number; phase: Phase; mode: string; running: boolean; startedAt: string; finishedAt: string; exitCode: number };
 type Phase = "check" | "build" | "accept";
@@ -331,7 +331,9 @@ async function syncBoard(cfg: Config, url: string, status: string, step?: string
 
 // ---------- Jobs ----------
 
-const containerName = (repo: string, n: number) => `sf-${repo.replace(/[^a-zA-Z0-9]+/g, "-").toLowerCase()}-${n}`;
+/** Repo als Teil von Container- und Image-Namen: nur [a-z0-9-] (Owner und Name, Sonderzeichen → "-"). */
+const repoSlug = (repo: string) => repo.replace(/[^a-zA-Z0-9]+/g, "-").toLowerCase();
+const containerName = (repo: string, n: number) => `sf-${repoSlug(repo)}-${n}`;
 const jobDir = (cfg: Config, repo: string, n: number) => join(cfg.dataDir, "jobs", `${repo.replace("/", "__")}__${n}`);
 const scenarioDir = (cfg: Config, repo: string, n: number) => join(cfg.dataDir, "scenarios", `${repo.replace("/", "__")}__${n}`);
 const agentLimits = (cfg: Config) => ["--memory", cfg.containerMemory, "--memory-swap", cfg.containerMemory,
@@ -393,7 +395,7 @@ async function imageFor(cfg: Config, repo: string): Promise<string> {
   let file: { sha: string; content: string };
   try { file = JSON.parse(await gh(["api", `repos/${repo}/contents/.factory/Dockerfile`])); } catch { return cfg.image; }
   const base = (await docker(["image", "inspect", cfg.image, "--format", "{{.Id}}"])).trim().replace("sha256:", "").slice(0, 12);
-  const tag = `sf-job-${repo.replace(/[^a-zA-Z0-9]+/g, "-").toLowerCase()}:${file.sha.slice(0, 12)}-${base}`;
+  const tag = `sf-job-${repoSlug(repo)}:${file.sha.slice(0, 12)}-${base}`;
   const exists = await docker(["image", "inspect", tag]).then(() => true).catch(() => false);
   if (!exists) {
     const dir = join(cfg.dataDir, "images", repo.replace("/", "__"));
@@ -539,7 +541,7 @@ let tailnetHinted: string | null = null; // zuletzt geloggter Grund für den Rü
 let caddyHash: { password: string; hash: string } | null = null; // Hash gilt nur für das Passwort, aus dem er berechnet wurde
 let caddyFresh = false; // Caddy einmal pro Runner-Start neu aufsetzen (Konfiguration kann sich geändert haben)
 let caddyWrittenFor: string | null | undefined; // Passwort (null = ohne Login), mit dem das Caddyfile zuletzt geschrieben wurde
-const previewNoticePosted = new Set<string>();
+const previewNoticeLink = new Map<string, string>(); // repo#pr → Link, mit dem der Vorschau-Kommentar zuletzt abgeglichen wurde
 const previewCrashes = new Map<string, CrashState>(); // Schlüssel: crashKey(repo, issue)
 const crashKey = (repo: string, issue: number) => JSON.stringify([repo, issue]);
 const crashKeyParts = (key: string) => JSON.parse(key) as [string, number];
@@ -672,47 +674,91 @@ const previewDir = (cfg: Config, name: string) => join(cfg.dataDir, "previews", 
 export const previewTailnet = (cfg: Config, env: Record<string, string | undefined> = process.env) =>
   env.TS_AUTHKEY ? tailnetSuffix(cfg.tailnetHost) : null;
 
+/** Präfix der Node-Container. Mit Unterstrichen, damit es nie mit Vorschau-Containern `sf-preview-<slug>-<issue>`
+ *  kollidiert (der Slug enthält nur [a-z0-9-]; sonst hieße der Node für `o/x` wie die Vorschau von `ts/o-x`). */
+const PREVIEW_NODE_PREFIX = "sf_preview_ts_";
+
+/** State-Volume und Serve-Datei eines Node-Containers, allein aus seinem Namen (auch für verwaiste Nodes). */
+const previewNodeFiles = (cfg: Config, name: string) =>
+  ({ stateVolume: `${name}-state`, serveFile: join(cfg.dataDir, "preview-ts", `${name}.json`) });
+
 /** Tailscale-Node einer Vorschau. Labels `sf.preview-ts`, `sf.repo`, `sf.issue` (bewusst ohne `software-factory` und
  *  `sf.preview`, damit Jobliste, Statusseite und Vorschau-Liste ihn nicht mitzählen). Eigenes State-Volume pro Vorschau;
  *  beim Entfernen wird der Node abgemeldet und das Volume gelöscht, der Name ist danach wieder frei (#75). */
 export function previewNode(cfg: Config, repo: string, issue: number): TailscaleNode {
-  const name = `sf-preview-ts-${repo.replace(/[^a-zA-Z0-9]+/g, "-").toLowerCase()}-${issue}`;
+  const name = `${PREVIEW_NODE_PREFIX}${repoSlug(repo)}-${issue}`;
   const host = previewTailnetName(repo, issue);
   return {
-    name, host, stateVolume: `${name}-state`, serveFile: join(cfg.dataDir, "preview-ts", `${name}.json`),
+    name, host, ...previewNodeFiles(cfg, name),
     labels: { "sf.preview-ts": "1", "sf.repo": repo, "sf.issue": String(issue), "sf.tailnet-host": host },
   };
 }
 
-/** Meldet einen Vorschau-Node ab, löscht Container, State-Volume und Serve-Datei (#75). Abmeldefehler werden nur geloggt. */
+/** Meldet einen Vorschau-Node ab, löscht Container, State-Volume und Serve-Datei (#75). Fehler werden nur geloggt. */
 async function retirePreviewNode(node: TailscaleNode) {
   await retireTailscaleNode({
-    docker: (a) => docker(a),
+    docker,
     onLogoutError: (e) => log("preview:tailnet-logout-failed", { node: node.name, error: String(e) }),
+    onVolumeError: (e) => log("preview:tailnet-volume-failed", { node: node.name, volume: node.stateVolume, error: String(e) }),
   }, node).catch((e) => log("preview:tailnet-error", { node: node.name, error: String(e) }));
   rmSync(node.serveFile, { force: true });
 }
 
-/** Vorschau-Nodes ohne zugehörige Vorschau (gleiches Repo und Issue mit `sf.preview=1`), z. B. nach Runner-Absturz oder
- *  wenn das Repo nicht mehr konfiguriert ist. Die Statusseiten-Sidecar ist nie dabei, auch nicht bei falschem Label. */
-export function orphanPreviewNodes(nodes: { name: string; repo: string; issue: number }[], previews: Pick<Preview, "repo" | "issue">[]) {
-  const live = new Set(previews.map((p) => `${p.repo}#${p.issue}`));
-  return nodes.filter((n) => n.name !== SIDECAR_NAME && n.name.startsWith("sf-preview-ts-") && !live.has(`${n.repo}#${n.issue}`));
+/** Startet den Node einer Vorschau: Port 80 im Tailnet → lokaler Caddy-Port (Login greift weiter), kein Funnel.
+ *  Liefert den Tailnet-Link oder null, wenn der Start scheitert (dann neuer Versuch im nächsten Zyklus). */
+async function startPreviewNode(cfg: Config, tailnet: string, repo: string, issue: number, slot: number): Promise<string | null> {
+  const node = previewNode(cfg, repo, issue);
+  try {
+    mkdirSync(dirname(node.serveFile), { recursive: true });
+    await startTailscaleNode({ docker, writeFile: writeFileSync }, { ...node, port: TAILNET_PORT(slot) });
+    return `http://${node.host}.${tailnet}`;
+  } catch (e) {
+    log("preview:tailnet-error", { repo, issue, error: String(e) });
+    return null;
+  }
 }
 
+/** Vorschau-Nodes ohne zugehörige Vorschau (gleiches Repo und Issue mit `sf.preview=1`), z. B. nach Runner-Absturz oder
+ *  wenn das Repo nicht mehr konfiguriert ist. Nur Container mit dem Node-Präfix, die Statusseiten-Sidecar ist so nie dabei. */
+export function orphanPreviewNodes(nodes: { name: string; repo: string; issue: number }[], previews: Pick<Preview, "repo" | "issue">[]) {
+  const live = new Set(previews.map((p) => `${p.repo}#${p.issue}`));
+  return nodes.filter((n) => n.name !== SIDECAR_NAME && n.name.startsWith(PREVIEW_NODE_PREFIX) && !live.has(`${n.repo}#${n.issue}`));
+}
+
+/** Node-Container (Label `sf.preview-ts=1` und Node-Präfix im Namen). */
 async function listPreviewNodes() {
   const out = await docker(["ps", "-a", "--filter", "label=sf.preview-ts=1", "--format", '{{.Names}}\t{{.Label "sf.repo"}}\t{{.Label "sf.issue"}}']);
   return out.split("\n").filter(Boolean).map((line) => {
     const [name, repo, issue] = line.split("\t");
     return { name, repo, issue: Number(issue) };
-  });
+  }).filter((n) => n.name.startsWith(PREVIEW_NODE_PREFIX));
+}
+
+/** Postet den Vorschau-Kommentar eines PRs einmal. Steht im vorhandenen Kommentar noch ein anderer Link und ist der neue
+ *  ein Tailnet-Link (Node kam später dazu), wird er auf den neuen Link aktualisiert: Kein IP:Port-Link bleibt stehen. */
+async function syncPreviewNotice(cfg: Config, repo: string, pr: number, link: string, tailnetLink: boolean) {
+  const key = `${repo}#${pr}`;
+  if (previewNoticeLink.get(key) === link) return;
+  const comments = JSON.parse(await gh(["pr", "view", String(pr), "-R", repo, "--json", "comments"])).comments as Comment[];
+  const existing = comments.find((c) => isFactoryComment(c) && c.body.includes(`${MARK}preview -->`));
+  if (!existing) {
+    await gh(["pr", "comment", String(pr), "-R", repo, "--body-file", "-"], previewNotice(cfg, link));
+  } else if (tailnetLink && !existing.body.includes(`\n${link}\n`)) {
+    const id = existing.url?.match(/#issuecomment-(\d+)$/)?.[1];
+    if (!id) { log("preview:notice-edit-failed", { repo, pr, error: "Kommentar-ID fehlt" }); return; }
+    await gh(["api", "-X", "PATCH", `repos/${repo}/issues/comments/${id}`, "--input", "-"], JSON.stringify({ body: previewNotice(cfg, link) }));
+    log("preview:notice-updated", { repo, pr, url: link });
+  }
+  previewNoticeLink.set(key, link);
 }
 
 /** Entfernt Container, Tailscale-Node und Quellordner einer Vorschau und loggt den Grund. */
 async function removePreview(cfg: Config, p: Preview, event: "preview:stopped" | "preview:failed", reason: string) {
   await docker(["rm", "-f", p.name]).catch(() => {});
-  // Node immer mit entfernen, auch wenn der Tailnet-Modus inzwischen aus ist (sonst bliebe er verwaist stehen)
-  await retirePreviewNode(previewNode(cfg, p.repo, p.issue));
+  // Node mit entfernen, auch wenn der Tailnet-Modus inzwischen aus ist (sonst bliebe er verwaist stehen).
+  // Ohne Node-Container (Fallback-Modus) nichts abmelden: sonst stünde bei jedem Entfernen ein falscher Fehler im Log.
+  const node = previewNode(cfg, p.repo, p.issue);
+  if ((await listPreviewNodes()).some((n) => n.name === node.name)) await retirePreviewNode(node);
   rmSync(previewDir(cfg, p.name), { recursive: true, force: true });
   log(event, { repo: p.repo, issue: p.issue, sha: p.sha, reason });
 }
@@ -774,7 +820,7 @@ async function syncPreviews(cfg: Config, repo: string, issues: Issue[]) {
     const slot = Array.from({ length: max }, (_, i) => i + 1).find((s) => !usedSlots.has(s));
     if (!slot) { log("preview:no-slot", { repo, issue: issueNr }); continue; }
     usedSlots.add(slot);
-    const name = `sf-preview-${repo.replace(/[^a-zA-Z0-9]+/g, "-").toLowerCase()}-${issueNr}`;
+    const name = `sf-preview-${repoSlug(repo)}-${issueNr}`;
     const image = await imageFor(cfg, repo);
 
     // 1. Quellcode in einem kurzen Container mit GitHub-Zugang holen …
@@ -795,29 +841,22 @@ async function syncPreviews(cfg: Config, repo: string, issues: Issue[]) {
       "--memory", cfg.preview.memory ?? "1500m", "--pids-limit", "2048",
       "-v", `${src}/app:/app`, "--entrypoint", "/factory/preview.sh", image]);
     changed = true;
-    let link = previewLink(cfg, slot);
-    // 3. Mit Tailnet: eigener Node, Port 80 im Tailnet → lokaler Caddy-Port (Login greift weiter), kein Funnel
-    if (tailnet) {
-      const node = previewNode(cfg, repo, issueNr);
-      try {
-        mkdirSync(dirname(node.serveFile), { recursive: true });
-        await startTailscaleNode({ docker: (a) => docker(a), writeFile: writeFileSync }, { ...node, port: TAILNET_PORT(slot) });
-        link = `http://${node.host}.${tailnet}`;
-      } catch (e) {
-        log("preview:tailnet-error", { repo, issue: issueNr, error: String(e) });
-      }
-    }
-    log("preview:started", { repo, issue: issueNr, pr: pr.number, url: link });
+    log("preview:started", { repo, issue: issueNr, pr: pr.number });
+  }
 
-    const key = `${repo}#${pr.number}`;
-    if (!previewNoticePosted.has(key)) {
-      const comments = JSON.parse(await gh(["pr", "view", String(pr.number), "-R", repo, "--json", "comments"])).comments as Comment[];
-      if (!comments.some((c) => isFactoryComment(c) && c.body.includes(`${MARK}preview -->`))) {
-        await gh(["pr", "comment", String(pr.number), "-R", repo, "--body-file", "-"],
-          previewNotice(cfg, link));
-      }
-      previewNoticePosted.add(key);
+  // 3. Mit Tailnet: jede Vorschau ohne Node bekommt einen (neu gestartet, früherer Start gescheitert oder Tailnet-Modus
+  //    erst später an). Dann Kommentar posten bzw. auf den Tailnet-Link aktualisieren.
+  const nodes = tailnet ? new Set((await listPreviewNodes()).map((n) => n.name)) : new Set<string>();
+  for (const p of (await listPreviews()).filter((x) => x.repo === repo)) {
+    const pr = wanted.get(p.issue);
+    if (!pr || pr.sha !== p.sha) continue;
+    let link: string | null = null;
+    if (tailnet) {
+      link = nodes.has(previewNode(cfg, repo, p.issue).name)
+        ? `http://${previewTailnetName(repo, p.issue)}.${tailnet}`
+        : await startPreviewNode(cfg, tailnet, repo, p.issue, p.slot);
     }
+    await syncPreviewNotice(cfg, repo, pr.number, link ?? previewLink(cfg, p.slot), link !== null);
   }
   if (changed) await writeCaddy(cfg, await listPreviews());
 }
@@ -834,9 +873,8 @@ async function cleanupOrphanPreviews(cfg: Config) {
   // Verwaiste Vorschau-Nodes (#75), auch wenn `preview` inzwischen aus der Config entfernt wurde
   const previews = await listPreviews();
   for (const n of orphanPreviewNodes(await listPreviewNodes(), previews)) {
-    // Name aus dem Container (nicht neu berechnet), Volume und Serve-Datei folgen der Konvention aus previewNode
-    await retirePreviewNode({ ...previewNode(cfg, n.repo, n.issue), name: n.name, stateVolume: `${n.name}-state`,
-      serveFile: join(cfg.dataDir, "preview-ts", `${n.name}.json`) });
+    // Name aus dem Container (nicht neu berechnet), Volume und Serve-Datei folgen daraus wie bei previewNode
+    await retirePreviewNode({ ...previewNode(cfg, n.repo, n.issue), name: n.name, ...previewNodeFiles(cfg, n.name) });
     log("preview:tailnet-orphan-removed", { node: n.name, repo: n.repo, issue: n.issue });
   }
 }

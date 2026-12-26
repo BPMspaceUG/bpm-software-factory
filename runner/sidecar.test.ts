@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { createSidecar, DEFAULT_STATUS_HOST, removeTailscaleNode, retireTailscaleNode, serveConfig, sidecarRunArgs, startTailscaleNode, statusHost, tailscaleNodeRunArgs } from "./sidecar.ts";
+import { createSidecar, DEFAULT_STATUS_HOST, retireTailscaleNode, serveConfig, sidecarRunArgs, startTailscaleNode, statusHost, tailscaleNodeRunArgs } from "./sidecar.ts";
 
 test("Serve-Konfiguration: Port 80 im Tailnet geht an den lokalen Statusserver, kein Funnel", () => {
   assert.deepEqual(serveConfig(3900), { TCP: { "80": { TCPForward: "127.0.0.1:3900" } } });
@@ -159,7 +159,7 @@ test("Statusseiten-Argumente sind genau die eines Nodes mit festen Statusseiten-
   );
 });
 
-test("Node starten: Serve-Datei für Port 80 → lokaler Port, alter Container weg, dann docker run; entfernen per rm -f", async () => {
+test("Node starten: Serve-Datei für Port 80 → lokaler Port, alter Container weg, dann docker run", async () => {
   const calls: string[][] = [];
   const files = new Map<string, string>();
   const docker = async (args: string[]) => { calls.push(args); return ""; };
@@ -168,10 +168,6 @@ test("Node starten: Serve-Datei für Port 80 → lokaler Port, alter Container w
   assert.deepEqual(calls[0], ["rm", "-f", "sf-preview-acme-shop-12"]);
   assert.deepEqual(calls[1], tailscaleNodeRunArgs(previewNode));
   assert.equal(calls.length, 2);
-
-  calls.length = 0;
-  await removeTailscaleNode({ docker }, previewNode);
-  assert.deepEqual(calls, [["rm", "-f", "sf-preview-acme-shop-12"]]);
 });
 
 test("Node starten: ein fehlschlagendes rm (kein alter Container) hält den Start nicht auf", async () => {
@@ -196,4 +192,13 @@ test("Node abmelden (#75): logout, dann Container, dann State-Volume; Statusseit
   calls.length = 0;
   await assert.rejects(retireTailscaleNode({ docker }, { name: "sf-status-ts", stateVolume: "sf-status-ts-state" }));
   assert.deepEqual(calls, []);
+});
+
+test("Node abmelden: Fehler beim Volume-Löschen werden gemeldet, nur \"no such volume\" nicht", async () => {
+  for (const [msg, reported] of [["Error: No such volume: x", 0], ["Error: volume is in use", 1]] as const) {
+    const errors: unknown[] = [];
+    const docker = async (args: string[]) => { if (args[0] === "volume") throw new Error(msg); return ""; };
+    await retireTailscaleNode({ docker, onVolumeError: (e) => errors.push(e) }, previewNode);
+    assert.equal(errors.length, reported, msg);
+  }
 });

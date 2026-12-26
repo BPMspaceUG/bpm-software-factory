@@ -536,7 +536,8 @@ test("Caddy: mit Tailnet-Vorschau zusätzlich ein nur lokaler HTTP-Port pro Slot
 const REPO = "BPMspaceUG/bpm-taildash";
 const reviewIssue = (n: number) => ({ number: n, title: "T", body: "B", url: `u${n}`, labels: [{ name: "factory:review" }], comments: [] });
 type WorldNode = { name: string; repo: string; issue: number };
-type World = { prs: Record<number, string>; previews?: { issue: number; sha: string; slot: number }[]; nodes?: WorldNode[] };
+type World = { prs: Record<number, string>; previews?: { issue: number; sha: string; slot: number }[]; nodes?: WorldNode[];
+  comments?: Record<number, { author: { login: string }; body: string; createdAt: string; url: string }[]> };
 function previewWorld(o: World) {
   const names = (o.previews ?? []).map((p) => ({ ...p, name: `sf-preview-bpmspaceug-bpm-taildash-${p.issue}` }));
   const nodes = [...(o.nodes ?? [])];
@@ -544,12 +545,22 @@ function previewWorld(o: World) {
     // Tailscale-Nodes der Vorschauen (Label sf.preview-ts=1), Ausgabe: Name, Repo, Issue
     if (cmd[0] === "docker" && cmd[1] === "ps" && cmd.includes("label=sf.preview-ts=1")) return nodes.map((n) => `${n.name}\t${n.repo}\t${n.issue}`).join("\n");
     if (cmd[0] === "docker" && cmd[1] === "rm") { const i = nodes.findIndex((n) => n.name === cmd.at(-1)); if (i >= 0) nodes.splice(i, 1); }
+    // Gestartete Nodes erscheinen danach in der Liste (wie bei docker)
+    if (cmd[0] === "docker" && cmd[1] === "run" && cmd.includes("sf.preview-ts=1")) {
+      const label = (k: string) => cmd.find((a, i) => cmd[i - 1] === "--label" && a.startsWith(`${k}=`))!.slice(k.length + 1);
+      nodes.push({ name: argAfter(cmd, "--name")!, repo: label("sf.repo"), issue: Number(label("sf.issue")) });
+    }
+    // Gestartete Vorschauen ebenso
+    if (cmd[0] === "docker" && cmd[1] === "run" && cmd.includes("sf.preview=1")) {
+      const label = (k: string) => cmd.find((a, i) => cmd[i - 1] === "--label" && a.startsWith(`${k}=`))!.slice(k.length + 1);
+      names.push({ name: argAfter(cmd, "--name")!, issue: Number(label("sf.issue")), sha: label("sf.sha"), slot: Number(label("sf.slot")) });
+    }
     if (cmd[0] === "gh" && cmd[1] === "pr" && cmd[2] === "list") {
       const n = Number(argAfter(cmd, "--head")!.split("/")[1]);
       const sha = o.prs[n];
       return JSON.stringify(sha && argAfter(cmd, "--state") === "open" ? [{ number: 100 + n, url: `https://x/pull/${100 + n}`, headRefOid: sha }] : []);
     }
-    if (cmd[0] === "gh" && cmd[1] === "pr" && cmd[2] === "view") return JSON.stringify({ comments: [] });
+    if (cmd[0] === "gh" && cmd[1] === "pr" && cmd[2] === "view") return JSON.stringify({ comments: o.comments?.[Number(cmd[3])] ?? [] });
     if (cmd[0] === "gh" && cmd[1] === "auth") return "tok\n";
     if (cmd[0] === "docker" && cmd[1] === "rm") { const i = names.findIndex((p) => p.name === cmd.at(-1)); if (i >= 0) names.splice(i, 1); }
     if (cmd[0] === "docker" && cmd[1] === "ps" && cmd.includes("label=sf.preview=1")) return names.map((p) => p.name).join("\n");
@@ -580,8 +591,10 @@ async function previewTick(o: World,
   const notice = calls.find((x) => x.cmd[0] === "gh" && x.cmd[1] === "pr" && x.cmd[2] === "comment")?.stdin ?? "";
   const removed = calls.filter((x) => x.cmd[0] === "docker" && x.cmd[1] === "rm").map((x) => x.cmd.at(-1));
   const dockerCalls = calls.filter((x) => x.cmd[0] === "docker").map((x) => x.cmd.slice(1));
-  return { config, dockerRuns, dockerCalls, notice, removed, logged, nodeRuns: dockerRuns.filter((c) => c.includes("tailscale/tailscale:stable")) };
+  const edits = calls.filter((x) => x.cmd[0] === "gh" && x.cmd[1] === "api" && x.cmd.includes("PATCH"));
+  return { config, dockerRuns, dockerCalls, notice, removed, logged, edits, nodeRuns: dockerRuns.filter((c) => c.includes("tailscale/tailscale:stable")) };
 }
+const NODE = (issue: number) => `sf_preview_ts_bpmspaceug-bpm-taildash-${issue}`;
 const labelsOf = (cmd: string[]) => cmd.flatMap((a, i) => (cmd[i - 1] === "--label" ? [a] : []));
 const envOf = (cmd: string[]) => cmd.flatMap((a, i) => (cmd[i - 1] === "-e" ? [a] : []));
 
@@ -590,7 +603,7 @@ test("Tailnet-Vorschau: mit TS_AUTHKEY und tailnetHost startet pro Vorschau ein 
   assert.equal(r.nodeRuns.length, 1);
   const node = r.nodeRuns[0];
   const name = argAfter(node, "--name")!;
-  assert.equal(name, "sf-preview-ts-bpmspaceug-bpm-taildash-31");
+  assert.equal(name, "sf_preview_ts_bpmspaceug-bpm-taildash-31");
   assert.ok(envOf(node).includes("TS_HOSTNAME=bpm-taildash-31-dev"));
   assert.ok(envOf(node).includes("TS_AUTHKEY"), "Key nur als Name, Wert kommt aus der Umgebung");
   assert.ok(!node.some((a) => a.includes("tskey-auth-x")), "Key-Wert nie in argv");
@@ -616,17 +629,17 @@ test("Tailnet-Vorschau: Kommentar nennt genau http://<name>.<tailnet>.ts.net ohn
 });
 
 test("Tailnet-Vorschau: beim Entfernen (kein offener PR, neuer Stand) wird der Node-Container mit entfernt", async () => {
-  const gone = await previewTick({ prs: {}, previews: [{ issue: 33, sha: "s1", slot: 1 }] });
+  const gone = await previewTick({ prs: {}, previews: [{ issue: 33, sha: "s1", slot: 1 }], nodes: [{ name: NODE(33), repo: REPO, issue: 33 }] });
   assert.ok(gone.removed.includes("sf-preview-bpmspaceug-bpm-taildash-33"));
-  assert.ok(gone.removed.includes("sf-preview-ts-bpmspaceug-bpm-taildash-33"));
-  const fresh = await previewTick({ prs: { 34: "s2" }, previews: [{ issue: 34, sha: "s1", slot: 1 }] });
-  assert.ok(fresh.removed.includes("sf-preview-ts-bpmspaceug-bpm-taildash-34"));
+  assert.ok(gone.removed.includes("sf_preview_ts_bpmspaceug-bpm-taildash-33"));
+  const fresh = await previewTick({ prs: { 34: "s2" }, previews: [{ issue: 34, sha: "s1", slot: 1 }], nodes: [{ name: NODE(34), repo: REPO, issue: 34 }] });
+  assert.ok(fresh.removed.includes("sf_preview_ts_bpmspaceug-bpm-taildash-34"));
   assert.equal(fresh.nodeRuns.length, 1, "neuer Stand bekommt wieder einen Node");
 });
 
 test("Tailnet-Vorschau: Node einer Vorschau eines nicht mehr konfigurierten Repos wird mit aufgeräumt", async () => {
-  const r = await previewTick({ prs: {}, previews: [{ issue: 35, sha: "s1", slot: 1 }] }, { repos: [] });
-  assert.ok(r.removed.includes("sf-preview-ts-bpmspaceug-bpm-taildash-35"));
+  const r = await previewTick({ prs: {}, previews: [{ issue: 35, sha: "s1", slot: 1 }], nodes: [{ name: NODE(35), repo: REPO, issue: 35 }] }, { repos: [] });
+  assert.ok(r.removed.includes("sf_preview_ts_bpmspaceug-bpm-taildash-35"));
 });
 
 test("Ohne TS_AUTHKEY oder ohne verwertbares tailnetHost: Kommentar wie bisher, kein Node, Hinweis nur einmal", async () => {
@@ -646,7 +659,6 @@ test("Ohne TS_AUTHKEY oder ohne verwertbares tailnetHost: Kommentar wie bisher, 
 });
 
 // #75: Abmelden vor dem Löschen, verwaiste Nodes wegräumen, Statusseiten-Sidecar nie anfassen
-const NODE = (issue: number) => `sf-preview-ts-bpmspaceug-bpm-taildash-${issue}`;
 const touching = (calls: string[][], name: string) => calls.filter((c) => c[0] !== "ps" && c.some((a) => a === name || a === `${name}-state`));
 
 test("Vorschau entfernen: erst Node abmelden, dann Container, dann State-Volume löschen", async () => {
@@ -680,10 +692,10 @@ test("Verwaiste Vorschau-Nodes (keine Vorschau mit gleichem Repo und Issue) werd
   const r = await previewTick({ prs: { 44: "s1" }, previews: [{ issue: 44, sha: "s1", slot: 1 }], nodes: [
     { name: NODE(44), repo: REPO, issue: 44 }, // gehört zu einer laufenden Vorschau: bleibt
     { name: NODE(45), repo: REPO, issue: 45 }, // Vorschau weg (z. B. Runner-Absturz)
-    { name: "sf-preview-ts-o-weg-7", repo: "o/weg", issue: 7 }, // Repo nicht mehr konfiguriert
+    { name: "sf_preview_ts_o-weg-7", repo: "o/weg", issue: 7 }, // Repo nicht mehr konfiguriert
   ] });
   assert.deepEqual(touching(r.dockerCalls, NODE(44)), []);
-  for (const name of [NODE(45), "sf-preview-ts-o-weg-7"]) {
+  for (const name of [NODE(45), "sf_preview_ts_o-weg-7"]) {
     assert.deepEqual(touching(r.dockerCalls, name), [["exec", name, "tailscale", "logout"], ["rm", "-f", name], ["volume", "rm", `${name}-state`]], name);
   }
 });
@@ -692,4 +704,48 @@ test("Aufräumen fasst die Statusseiten-Sidecar nie an, auch wenn sie als Vorsch
   const r = await previewTick({ prs: {}, previews: [{ issue: 46, sha: "s1", slot: 1 }],
     nodes: [{ name: "sf-status-ts", repo: REPO, issue: 46 }, { name: "sf-status-ts", repo: "o/weg", issue: 1 }] });
   assert.deepEqual(touching(r.dockerCalls, "sf-status-ts"), []);
+});
+
+test("Container-Namen: Vorschau-Nodes kollidieren nie mit Vorschauen, auch nicht bei Owner \"ts\"", async () => {
+  const r = await previewTick({ prs: { 47: "s1" } });
+  const node = argAfter(r.nodeRuns[0], "--name")!;
+  assert.equal(node, NODE(47));
+  // Vorschau von "ts/bpmspaceug-bpm-taildash" hieße sf-preview-ts-bpmspaceug-bpm-taildash-47
+  assert.ok(!node.startsWith("sf-preview-"));
+});
+
+test("Ohne Node-Container (Fallback-Modus): Entfernen ohne Abmeldeversuch und ohne logout-failed im Log", async () => {
+  const r = await previewTick({ prs: {}, previews: [{ issue: 48, sha: "s1", slot: 1 }] }, {}, null);
+  assert.ok(r.removed.includes("sf-preview-bpmspaceug-bpm-taildash-48"));
+  assert.deepEqual(r.dockerCalls.filter((c) => c[0] === "exec" || (c[0] === "volume" && c[1] === "rm")), []);
+  assert.ok(!r.logged.some((l) => l.includes("preview:tailnet-logout-failed")));
+});
+
+test("Laufende Vorschau ohne Node (Start schlug fehl oder Tailnet kam später): Node startet, Kommentar bekommt den Tailnet-Link", async () => {
+  const old = { author: { login: "alex" }, createdAt: "2026-01-01T00:00:00Z", url: "https://github.com/x/pull/149#issuecomment-9876",
+    body: previewNotice(cfg({ preview: { host: "1.2.3.4" } }), "http://1.2.3.4:4002") };
+  const r = await previewTick({ prs: { 49: "s1" }, previews: [{ issue: 49, sha: "s1", slot: 2 }], comments: { 149: [old] } });
+  assert.equal(r.nodeRuns.length, 1);
+  assert.equal(argAfter(r.nodeRuns[0], "--name"), NODE(49));
+  const serveMount = r.nodeRuns[0].find((a) => a.endsWith(":/config/serve.json:ro"))!;
+  assert.deepEqual(JSON.parse(readFileSync(serveMount.split(":")[0], "utf8")), { TCP: { "80": { TCPForward: "127.0.0.1:4502" } } });
+  assert.equal(r.notice, "", "kein zweiter Kommentar");
+  assert.equal(r.edits.length, 1);
+  assert.ok(r.edits[0].cmd.includes("repos/BPMspaceUG/bpm-taildash/issues/comments/9876"));
+  const body = JSON.parse(r.edits[0].stdin).body;
+  assert.equal(body, previewNotice(r.config, "http://bpm-taildash-49-dev.tail1234.ts.net"));
+  assert.doesNotMatch(body, /1\.2\.3\.4|:4002/);
+  assert.match(body, /Nach Merge oder Schließen des PRs wird sie entfernt/);
+
+  // Nächster Zyklus: Node läuft, Kommentar stimmt schon → nichts zu tun
+  const again = await previewTick({ prs: { 49: "s1" }, previews: [{ issue: 49, sha: "s1", slot: 2 }], nodes: [{ name: NODE(49), repo: REPO, issue: 49 }],
+    comments: { 149: [{ ...old, body }] } });
+  assert.equal(again.nodeRuns.length, 0);
+  assert.equal(again.edits.length, 0);
+});
+
+test("Laufende Vorschau ohne Node im Fallback-Modus: kein Node, kein Kommentar-Edit", async () => {
+  const r = await previewTick({ prs: { 50: "s1" }, previews: [{ issue: 50, sha: "s1", slot: 1 }] }, {}, null);
+  assert.equal(r.nodeRuns.length, 0);
+  assert.equal(r.edits.length, 0);
 });

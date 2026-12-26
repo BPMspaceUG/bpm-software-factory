@@ -11,7 +11,7 @@ import { execFileSync } from "node:child_process";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  boardUrl, createJobSource, createOwnerType, createPrSource, fetchOpenPrs, inspectFactoryContainers, PR_FETCH_TIMEOUT_MS, METRICS_TAIL_BYTES, readBuildInfo, readDevLinks, readTail, recentRuns, renderStatusPage, startStatusServer, STATUS_DOCKER_TIMEOUT_MS, statusPort,
+  boardUrl, createJobSource, createOwnerType, createPrSource, createRunnerSource, fetchOrgRunner, RUNNER_FETCH_TIMEOUT_MS, fetchOpenPrs, inspectFactoryContainers, PR_FETCH_TIMEOUT_MS, METRICS_TAIL_BYTES, readBuildInfo, readDevLinks, readTail, recentRuns, renderStatusPage, type SelfHostedRunnerConfig, startStatusServer, STATUS_DOCKER_TIMEOUT_MS, statusPort,
 } from "./status.ts";
 import { createSidecar } from "./sidecar.ts";
 
@@ -27,6 +27,9 @@ export type Config = {
   image: string;
   dataDir: string;
   containerMemory: string;
+  /** CPU-Grenze pro Agent-Container (docker --cpus, z. B. 1.5). Lässt Reserve für CI-Jobs auf einem self-hosted Runner.
+   *  Standard: keine Grenze (wie bisher). Ungültige Werte werden mit Log-Eintrag ignoriert. */
+  containerCpus?: number;
   /** Wie oft die Abnahme zurück in die Entwicklung geben darf. Danach entscheidet der Mensch. */
   maxReworks: number;
   /** GitHub-Nutzer, deren Kommentare die Factory als Antwort oder Änderungswunsch annimmt (zusätzlich zum eigenen Login) */
@@ -44,6 +47,9 @@ export type Config = {
   /** Hostname der Statusseite im Tailnet (eigener Tailscale-Node, nur mit TS_AUTHKEY in secrets.env). Standard: bpm-software-factory.
    *  Muss im Tailnet eindeutig sein: Der Standard gilt nur für den Einzelbetrieb, jede weitere Factory braucht einen eigenen Wert. */
   statusHost?: string;
+  /** Self-hosted GitHub Actions Runner, dessen Zustand die Statusseite unter /runner.json meldet (SF-15, #63).
+   *  Ohne Angabe: "state": "not-configured". */
+  selfHostedRunner?: SelfHostedRunnerConfig;
 };
 
 type Comment = { author: { login: string } | null; body: string; createdAt: string };
@@ -82,8 +88,31 @@ function log(event: string, data: Record<string, unknown> = {}) {
   console.log(JSON.stringify({ t: new Date().toISOString(), event, ...data }));
 }
 
+/** Zuletzt geloggter ungültiger Wert pro Config-Schlüssel. loadConfig läuft bei jedem Takt, gemeldet wird nur eine Änderung. */
+const lastInvalid = new Map<string, string>();
+
+/** Entfernt einen ungültigen Schlüssel aus der Config und loggt ihn, wenn der Wert neu ist. */
+function dropInvalid(c: Record<string, unknown>, key: string, hint: string) {
+  const value = JSON.stringify(c[key]);
+  if (lastInvalid.get(key) !== value) log("config:invalid", { key, value: c[key], hint });
+  lastInvalid.set(key, value);
+  delete c[key];
+}
+
+const nonEmpty = (v: unknown) => typeof v === "string" && v.trim() !== "";
+
 export function loadConfig(path = CONFIG_PATH): Config {
   const c = JSON.parse(readFileSync(path, "utf8"));
+  if ("containerCpus" in c) {
+    const cpus = typeof c.containerCpus === "number" || (typeof c.containerCpus === "string" && c.containerCpus.trim()) ? Number(c.containerCpus) : NaN;
+    if (Number.isFinite(cpus) && cpus > 0) { c.containerCpus = cpus; lastInvalid.delete("containerCpus"); }
+    else dropInvalid(c, "containerCpus", "Positive Zahl erwartet, z. B. 1.5. Agent-Container laufen ohne CPU-Grenze.");
+  }
+  if ("selfHostedRunner" in c) {
+    const r = c.selfHostedRunner;
+    if (r && typeof r === "object" && !Array.isArray(r) && nonEmpty(r.org) && nonEmpty(r.name)) lastInvalid.delete("selfHostedRunner");
+    else dropInvalid(c, "selfHostedRunner", 'Erwartet { "org": "<GitHub-Organisation>", "name": "<Runner-Name>" }. /runner.json meldet not-configured.');
+  }
   return {
     label: "factory", maxParallel: 2, model: "opus", workflow: "starter-kit", pollSeconds: 60,
     jobTimeoutMinutes: 90, image: "software-factory-job:latest", dataDir: "/var/lib/software-factory",
@@ -302,7 +331,8 @@ async function syncBoard(cfg: Config, url: string, status: string, step?: string
 const containerName = (repo: string, n: number) => `sf-${repo.replace(/[^a-zA-Z0-9]+/g, "-").toLowerCase()}-${n}`;
 const jobDir = (cfg: Config, repo: string, n: number) => join(cfg.dataDir, "jobs", `${repo.replace("/", "__")}__${n}`);
 const scenarioDir = (cfg: Config, repo: string, n: number) => join(cfg.dataDir, "scenarios", `${repo.replace("/", "__")}__${n}`);
-const agentLimits = (cfg: Config) => ["--memory", cfg.containerMemory, "--memory-swap", cfg.containerMemory, "--pids-limit", "4096", "--shm-size", "1g"];
+const agentLimits = (cfg: Config) => ["--memory", cfg.containerMemory, "--memory-swap", cfg.containerMemory,
+  ...(cfg.containerCpus ? ["--cpus", String(cfg.containerCpus)] : []), "--pids-limit", "4096", "--shm-size", "1g"];
 
 async function listContainers(): Promise<Container[]> {
   const names = (await docker(["ps", "-a", "--filter", "label=software-factory=1", "--format", "{{.Names}}"])).split("\n").filter(Boolean);
@@ -940,8 +970,13 @@ async function main() {
     const tickPrs = () => { prs.tick().catch((e) => log("status:prs-error", { error: String(e) })); };
     tickPrs();
     setInterval(tickPrs, PR_TICK_INTERVAL_MS);
+    // Runner-Health-Check (SF-15, #63): GitHub-API mit dem Host-Token über gh, Ergebnis kurz zwischengespeichert.
+    const runner = createRunnerSource({
+      config: () => cfg.selfHostedRunner, log,
+      fetch: (org, name) => fetchOrgRunner((args) => run(["gh", ...args], { timeoutMs: RUNNER_FETCH_TIMEOUT_MS }), org, name),
+    });
     startStatusServer({
-      port: statusPort(cfg), log,
+      port: statusPort(cfg), log, runner,
       render: async (lang) => renderStatusPage({
         ...(await jobs()), board: boardUrl(cfg.project, ownerType?.current(cfg.project?.owner)),
         recent: recentRuns(readTail(join(cfg.dataDir, "metrics.jsonl"), METRICS_TAIL_BYTES), Date.now()),

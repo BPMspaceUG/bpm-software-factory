@@ -12,6 +12,8 @@
   "_statusHost": "statusHost muss im Tailnet eindeutig sein. Der Standard bpm-software-factory gilt nur für den Einzelbetrieb, jede weitere Factory-Instanz braucht einen eigenen Wert, z. B. bpm-software-factory-2.",
   "jobTimeoutMinutes": 90,
   "containerMemory": "3g",
+  "containerCpus": 1,
+  "_containerCpus": "CPU-Grenze pro Agent-Container (docker --cpus). Lässt Reserve für CI-Jobs auf dem self-hosted Runner. Weglassen = keine Grenze (Standard, wie bisher). Ungültige Werte (leer, negativ, keine Zahl) werden mit Log-Eintrag ignoriert.",
   "allowedUsers": [],
   "preview": {
     "host": "AUTO",
@@ -23,5 +25,6 @@
   "tailnetHost": "AUTO",
   "improve": {
     "everyDays": 0
-  }
+  },
+  "_selfHostedRunner": "Optional: self-hosted GitHub Actions Runner, dessen Zustand die Statusseite unter /runner.json meldet. Form: \"selfHostedRunner\": { \"org\": \"<GitHub-Organisation>\", \"name\": \"<Runner-Name>\" }. Bewusst ohne Beispielwert, damit frische Installationen keinen Runner abfragen. Ohne Eintrag meldet /runner.json \"not-configured\", fehlerhafte Einträge werden mit Log-Eintrag ignoriert."
 }

@@ -310,11 +310,12 @@ test("factory-verify: grün nur, wenn alle Checks bestehen", () => {
 
 // ---------- Auswertung eines beendeten Laufs (GitHub und Docker simuliert) ----------
 
-import { finish } from "./main.ts";
+import { finish, loadConfig, tick } from "./main.ts";
 
 type Call = { cmd: string[]; stdin: string };
 const calls: Call[] = [];
 let headSha = "abc1234";
+let openIssues: any[] = [];
 (globalThis as any).Bun = {
   spawn(cmd: string[], opts: any) {
     const call: Call = { cmd, stdin: "" };
@@ -323,6 +324,8 @@ let headSha = "abc1234";
     if (cmd[0] === "gh" && cmd[1] === "issue" && cmd[2] === "view") out = JSON.stringify(issue([]));
     if (cmd[0] === "gh" && cmd[1] === "api" && String(cmd[2]).includes("/git/ref/heads/")) out = headSha + "\n";
     if (cmd[0] === "gh" && cmd[1] === "pr" && cmd[2] === "diff") out = "src/app/page.tsx\n";
+    if (cmd[0] === "gh" && cmd[1] === "issue" && cmd[2] === "list") out = JSON.stringify(cmd.includes("open") ? openIssues : []);
+    if (cmd[0] === "gh" && cmd[1] === "pr" && cmd[2] === "list") out = "[]";
     return {
       stdout: new Blob([out]).stream(), stderr: new Blob([""]).stream(), kill() {},
       exited: (async () => { if (opts.stdin instanceof Blob) call.stdin = await opts.stdin.text(); return 0; })(),
@@ -392,4 +395,96 @@ test("Fehlerkommentar enthält keine Server-Dateien und keine Tokens", async () 
     startedAt: "2026-11-11T10:00:00Z", finishedAt: "2026-11-11T10:05:00Z", exitCode: 1 });
   const posted = calls.map((x) => x.stdin).join("\n");
   assert.ok(!posted.includes("GEHEIM"));
+});
+
+// ---------- CPU- und Speichergrenze der Agent-Container (SF-15, #62) ----------
+
+const newIssue = (n: number) => ({ number: n, title: "T", body: "B", url: `u${n}`, labels: [{ name: "factory:new" }], comments: [] });
+const agentStarts = () => calls.filter((x) => x.cmd[0] === "docker" && x.cmd[1] === "run").map((x) => x.cmd);
+const argAfter = (cmd: string[], flag: string) => (cmd.includes(flag) ? cmd[cmd.indexOf(flag) + 1] : undefined);
+
+test("Agent-Container startet mit der konfigurierten CPU- und Speichergrenze", async () => {
+  openIssues = [newIssue(7)];
+  calls.length = 0;
+  await tick(cfg({ repos: ["a/b"], containerCpus: 1.5 }));
+  const starts = agentStarts();
+  assert.equal(starts.length, 1);
+  assert.equal(argAfter(starts[0], "--cpus"), "1.5");
+  assert.equal(argAfter(starts[0], "--memory"), "3g");
+});
+
+test("Zwei gleichzeitige Läufe bekommen beide die CPU-Grenze", async () => {
+  openIssues = [newIssue(7), newIssue(8)];
+  calls.length = 0;
+  await tick(cfg({ repos: ["a/b"], maxParallel: 2, containerCpus: 2 }));
+  const starts = agentStarts();
+  assert.equal(starts.length, 2);
+  for (const s of starts) { assert.equal(argAfter(s, "--cpus"), "2"); assert.equal(argAfter(s, "--memory"), "3g"); }
+});
+
+test("Verbesserungs-Lauf bekommt dieselbe CPU-Grenze", async () => {
+  openIssues = [];
+  const config = cfg({ repos: ["a/b"], containerCpus: 1, factoryRepo: "a/factory" });
+  writeFileSync(join(config.dataDir, "improve-requested"), "");
+  calls.length = 0;
+  await tick(config);
+  const starts = agentStarts();
+  assert.equal(starts.length, 1);
+  assert.equal(argAfter(starts[0], "--cpus"), "1");
+});
+
+test("Ohne CPU-Grenze startet der Agent wie bisher ohne --cpus", async () => {
+  openIssues = [newIssue(7)];
+  calls.length = 0;
+  await tick(cfg({ repos: ["a/b"] }));
+  assert.equal(argAfter(agentStarts()[0], "--cpus"), undefined);
+});
+
+test("loadConfig: ungültige CPU-Grenze führt zu Log-Eintrag und Standardverhalten", (t) => {
+  for (const bad of ["", -1, 0, "viel", null, true]) {
+    const file = join(tmp(), "config.json");
+    writeFileSync(file, JSON.stringify({ repos: [], containerCpus: bad }));
+    const logged: string[] = [];
+    const m = t.mock.method(console, "log", (line: string) => { logged.push(line); });
+    const c = loadConfig(file);
+    m.mock.restore();
+    assert.equal(c.containerCpus, undefined, `Wert ${JSON.stringify(bad)}`);
+    assert.ok(logged.some((l) => l.includes("config:invalid") && l.includes("containerCpus")), `Wert ${JSON.stringify(bad)}`);
+  }
+  const file = join(tmp(), "config.json");
+  writeFileSync(file, JSON.stringify({ repos: [], containerCpus: "1.5" }));
+  assert.equal(loadConfig(file).containerCpus, 1.5);
+});
+
+test("loadConfig: ungültige CPU-Grenze wird nur einmal pro Wert geloggt, nicht bei jedem Takt", (t) => {
+  const file = join(tmp(), "config.json");
+  const logged: string[] = [];
+  const m = t.mock.method(console, "log", (line: string) => { logged.push(line); });
+  const invalid = () => logged.filter((l) => l.includes("config:invalid") && l.includes("containerCpus")).length;
+  const load = (containerCpus: unknown) => { writeFileSync(file, JSON.stringify({ repos: [], containerCpus })); return loadConfig(file); };
+  load("kaputt-1"); load("kaputt-1"); load("kaputt-1");
+  assert.equal(invalid(), 1);
+  load("kaputt-2");
+  assert.equal(invalid(), 2);
+  load(2); load("kaputt-2");
+  m.mock.restore();
+  assert.equal(invalid(), 3, "nach einem gültigen Wert wird derselbe Fehler wieder gemeldet");
+});
+
+test("loadConfig: fehlerhafter selfHostedRunner wird (einmal) geloggt und gilt als nicht konfiguriert", (t) => {
+  const file = join(tmp(), "config.json");
+  const bads = ["ico-runner-1", null, [], { org: "acme" }, { name: "r1" }, { org: "", name: "r1" }, { org: "acme", name: " " }, { org: 1, name: "r1" }];
+  for (const bad of bads) {
+    writeFileSync(file, JSON.stringify({ repos: [], selfHostedRunner: bad }));
+    const logged: string[] = [];
+    const m = t.mock.method(console, "log", (line: string) => { logged.push(line); });
+    const first = loadConfig(file);
+    const second = loadConfig(file);
+    m.mock.restore();
+    assert.equal(first.selfHostedRunner, undefined, `Wert ${JSON.stringify(bad)}`);
+    assert.equal(second.selfHostedRunner, undefined, `Wert ${JSON.stringify(bad)}`);
+    assert.equal(logged.filter((l) => l.includes("config:invalid") && l.includes("selfHostedRunner")).length, 1, `Wert ${JSON.stringify(bad)}`);
+  }
+  writeFileSync(file, JSON.stringify({ repos: [], selfHostedRunner: { org: "acme", name: "r1" } }));
+  assert.deepEqual(loadConfig(file).selfHostedRunner, { org: "acme", name: "r1" });
 });

@@ -5,7 +5,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import {
-  boardUrl, createJobSource, formatRuntime, readDevLinks, createPrSource, fetchOpenPrs, langFromUrl, parseLang, readBuildInfo, t, TRANSLATIONS, createOwnerType, DEFAULT_STATUS_PORT, inspectFactoryContainers, jobRows, readTail, RECENT_MAX_ROWS, recentRuns, renderStatusPage, STATUS_REFRESH_SECONDS, startStatusServer, statusPort, createRunnerSource, fetchOrgRunner, RunnerNotFoundError,
+  boardUrl, ORGA_ABBR, orgaOf, repoLabel, createJobSource, formatRuntime, readDevLinks, createPrSource, fetchOpenPrs, langFromUrl, parseLang, readBuildInfo, t, TRANSLATIONS, createOwnerType, DEFAULT_STATUS_PORT, inspectFactoryContainers, jobRows, readTail, RECENT_MAX_ROWS, recentRuns, renderStatusPage, STATUS_REFRESH_SECONDS, startStatusServer, statusPort, createRunnerSource, fetchOrgRunner, RunnerNotFoundError,
 } from "./status.ts";
 import type { AddressInfo } from "node:net";
 import { once } from "node:events";
@@ -586,7 +586,7 @@ test("PR-Quelle: Fehler und Zeitlimit treffen nur die Karte dieses Repos, nächs
 /** Die Karte eines Repos aus der Seite (von <article data-repo="…"> bis </article>). */
 const card = (html: string, repo: string) => html.match(new RegExp(`<article class="pr-card[^"]*" data-repo="${repo}">[\\s\\S]*?</article>`))?.[0] ?? "";
 
-test("Seite: eine Karte pro Repo mit „X offen“ (Drafts zählen mit), PRs mit Nummer, Link und genau einem Chip", () => {
+test("Seite: eine Karte pro Repo mit PR-Zahl im Badge (Drafts zählen mit), PRs mit Nummer, Link und genau einem Chip", () => {
   const html = page({
     jobs: jobRows([job("acme/shop", 12)], NOW),
     prCards: [
@@ -597,12 +597,12 @@ test("Seite: eine Karte pro Repo mit „X offen“ (Drafts zählen mit), PRs mit
   assert.equal(html.match(/<article class="pr-card/g)?.length, 2);
   const shop = card(html, "acme/shop");
   assert.match(shop, /acme\/shop/);
-  assert.match(shop, /4 offen/);
+  assert.match(shop, /<span class="badge-count"[^>]*>4<\/span>/);
   assert.match(shop, /#1 <a href="https:\/\/github.com\/acme\/shop\/pull\/1"[^>]*>PR 1<\/a>/);
   const chips = [...shop.matchAll(/<span class="chip [\w-]+">([^<]*)<\/span>/g)].map((m) => m[1]);
   assert.deepEqual(chips, ["bereit zu mergen", "Konflikt mit main", "Entwurf", "wird geprüft"]);
   const blog = card(html, "acme/blog");
-  assert.match(blog, /0 offen/);
+  assert.match(blog, /<span class="badge-count"[^>]*>0<\/span>/);
   assert.match(blog, /Kein Rückstand/);
   assert.doesNotMatch(blog, /<li/);
   assert.match(html, /<td>acme\/shop<\/td>/, "Job-Tabelle bleibt");
@@ -641,9 +641,9 @@ test("Seite: Fehler betrifft nur die Karte des Repos, Fehlertext escaped; noch n
   assert.match(card(html, "acme/shop"), /GitHub-Abfrage fehlgeschlagen/);
   assert.match(card(html, "acme/shop"), /&lt;script&gt;x&lt;\/script&gt; rate limit/);
   assert.doesNotMatch(card(html, "acme/blog"), /fehlgeschlagen/);
-  assert.match(card(html, "acme/blog"), /1 offen/);
+  assert.match(card(html, "acme/blog"), /<span class="badge-count"[^>]*>1<\/span>/);
   assert.match(card(html, "acme/new"), /werden geladen/);
-  assert.doesNotMatch(card(html, "acme/new"), /offen|fehlgeschlagen/);
+  assert.doesNotMatch(card(html, "acme/new"), /offen|fehlgeschlagen|badge-count/);
   assert.match(html, /<td>acme\/shop<\/td>/);
 });
 
@@ -1022,7 +1022,7 @@ test("Typografie: Titel in Big Shoulders, Fließtext in Public Sans, PR-Nummern/
   assert.equal(family(".pr-card li a"), sans);
   assert.equal(family(".chip"), mono);
   assert.equal(family(".checks"), mono);
-  assert.equal(family(".pr-card .count"), mono);
+  assert.equal(family(".pr-card .badge-count"), mono);
   for (const m of css.matchAll(/font-family:\s*([^;}]+)/g)) assert.match(m[1].trim(), /, system-ui, sans-serif$/, `Fallback fehlt: ${m[1]}`);
 });
 
@@ -1191,4 +1191,98 @@ test("Server: /runner.json ohne Runner-Quelle oder Config meldet not-configured"
       server.close();
     }
   }
+});
+
+// SF-14.1 (#65): Orga aus dem Repo-String und Kürzel im Kartenkopf.
+test("orgaOf: Teil vor dem ersten „/“, ohne „/“ der ganze String (EC-3)", () => {
+  assert.equal(orgaOf("BPMspaceUG/bpm-software-factory"), "BPMspaceUG");
+  assert.equal(orgaOf("International-Certification-Org/ico-web"), "International-Certification-Org");
+  assert.equal(orgaOf("acme/shop/extra"), "acme");
+  assert.equal(orgaOf("lonely"), "lonely");
+  assert.equal(orgaOf(""), "");
+});
+
+test("ORGA_ABBR/repoLabel: BPM und ICO gekürzt, unbekannte Orga und Repo ohne „/“ unverändert (AK-1–AK-3)", () => {
+  assert.equal(ORGA_ABBR["BPMspaceUG"], "BPM");
+  assert.equal(ORGA_ABBR["International-Certification-Org"], "ICO");
+  assert.equal(repoLabel("BPMspaceUG/bpm-software-factory"), "BPM/bpm-software-factory");
+  assert.equal(repoLabel("International-Certification-Org/ico-web"), "ICO/ico-web");
+  assert.equal(repoLabel("acme/shop"), "acme/shop");
+  assert.equal(repoLabel("lonely"), "lonely");
+  assert.equal(repoLabel("constructor/x"), "constructor/x", "kein Treffer über Object.prototype");
+});
+
+test("Seite: Kartenkopf zeigt BPM/…, ICO/…, unbekannte Orga voll; data-repo bleibt der volle Name (AK-1–AK-3)", () => {
+  const html = page({
+    prCards: [
+      { repo: "BPMspaceUG/bpm-software-factory", status: "ok", prs: [] },
+      { repo: "International-Certification-Org/ico-web", status: "pending" },
+      { repo: "acme/shop", status: "error", error: "x" },
+      { repo: "lonely", status: "ok", prs: [] },
+    ],
+  });
+  const h3 = (repo: string) => card(html, repo).match(/<h3[^>]*>([^<]*)<\/h3>/)?.[1];
+  assert.equal(h3("BPMspaceUG/bpm-software-factory"), "BPM/bpm-software-factory");
+  assert.equal(h3("International-Certification-Org/ico-web"), "ICO/ico-web");
+  assert.equal(h3("acme/shop"), "acme/shop");
+  assert.equal(h3("lonely"), "lonely");
+  assert.match(card(html, "BPMspaceUG/bpm-software-factory"), /<h3 title="BPMspaceUG\/bpm-software-factory">/, "voller Name als Tooltip");
+});
+
+test("Seite: Kartenkopf auf einer Zeile, Überlänge mit Ellipse (AK-4)", () => {
+  const h3 = rule(styleOf(page()), ".pr-card h3");
+  assert.match(h3, /white-space:\s*nowrap/);
+  assert.match(h3, /text-overflow:\s*ellipsis/);
+  assert.match(h3, /overflow:\s*hidden/);
+  assert.match(h3, /min-width:\s*0/);
+  assert.doesNotMatch(h3, /overflow-wrap:\s*anywhere/);
+  assert.doesNotMatch(rule(styleOf(page()), ".pr-card header"), /flex-wrap:\s*wrap/, "Kopf bricht nicht um");
+});
+
+const badge = (cardHtml: string) => cardHtml.match(/<span class="badge-count"[^>]*>([^<]*)<\/span>/);
+
+test("Seite: Karte „ok“ zeigt oben rechts einen Badge mit der nackten Zahl (auch 0) statt „N offen“ (AK-5)", () => {
+  const prs = (n: number) => Array.from({ length: n }, (_, i) => pr(i + 1));
+  const html = page({
+    prCards: [
+      { repo: "acme/zero", status: "ok", prs: [] },
+      { repo: "acme/one", status: "ok", prs: prs(1) },
+      { repo: "acme/many", status: "ok", prs: prs(12) },
+    ],
+  });
+  assert.equal(badge(card(html, "acme/zero"))?.[1], "0");
+  assert.equal(badge(card(html, "acme/one"))?.[1], "1");
+  assert.equal(badge(card(html, "acme/many"))?.[1], "12");
+  for (const repo of ["acme/zero", "acme/one", "acme/many"]) {
+    const c = card(html, repo);
+    assert.doesNotMatch(c.replace(/<span class="badge-count"[^>]*>/, ""), /\d+ offen/, "kein Fließtext „N offen“ mehr");
+    assert.match(c, /<header>[\s\S]*<span class="badge-count"[^>]*>\d+<\/span><\/header>/, "Badge ist letztes Element im Kopf (rechts)");
+  }
+  assert.match(badge(card(html, "acme/one"))?.[0] ?? "", /aria-label="1 offen"/, "Screenreader hört weiter „N offen“");
+  const en = renderStatusPage({ jobs: [], board: null, updatedAt: NOW, stale: false, recent: [], prCards: [{ repo: "acme/one", status: "ok", prs: prs(1) }] }, { lang: "en" });
+  assert.match(badge(card(en, "acme/one"))?.[0] ?? "", /aria-label="1 open"/);
+});
+
+test("Seite: Karten „pending“ und „error“ zeigen keinen Badge (AK-6)", () => {
+  const html = page({
+    prCards: [
+      { repo: "acme/new", status: "pending" },
+      { repo: "acme/bad", status: "error", error: "rate limit" },
+    ],
+  });
+  assert.equal(badge(card(html, "acme/new")), null);
+  assert.equal(badge(card(html, "acme/bad")), null);
+  assert.match(card(html, "acme/bad"), /<article class="pr-card error"/, "Fehlerrahmen bleibt");
+});
+
+test("CSS: Badge rund, wächst mit der Zahl, Hintergrund aus SF-8-Akzent statt Ampelfarben (EC-4)", () => {
+  const css = styleOf(page());
+  const b = rule(css, ".pr-card .badge-count");
+  assert.match(b, /background:\s*var\(--accent\)/);
+  assert.doesNotMatch(b, /--(good|warn)/);
+  assert.match(b, /border-radius:\s*999px/);
+  assert.match(b, /min-width:\s*[\d.]+(rem|em)/, "einstellig rund");
+  assert.match(b, /white-space:\s*nowrap/);
+  assert.doesNotMatch(b, /(?<![-\w])width:|overflow:\s*hidden/, "keine feste Breite, nichts abgeschnitten");
+  assert.match(b, /flex-shrink:\s*0/, "Badge wird von langem Namen nicht gequetscht");
 });

@@ -545,11 +545,37 @@ function checksBadge(lang: Lang, c: ChecksSummary): string {
   return `<span class="checks ${cls}">${escapeHtml(text)}</span>`;
 }
 
+/** Organisation eines Repo-Strings `<owner>/<repo>`: Teil vor dem ersten „/“, ohne „/“ der ganze String (SF-14 EC-3). */
+export function orgaOf(repo: string): string {
+  const i = repo.indexOf("/");
+  return i < 0 ? repo : repo.slice(0, i);
+}
+
+/** Kürzel bekannter Organisationen für den Kartenkopf (SF-14). Unbekannte Orgas haben keinen Eintrag. */
+export const ORGA_ABBR: Readonly<Record<string, string>> = Object.freeze({
+  "BPMspaceUG": "BPM",
+  "International-Certification-Org": "ICO",
+});
+
+/** Kürzel einer Orga laut ORGA_ABBR, sonst der unveränderte Name. */
+export function orgaAbbr(orga: string): string {
+  return Object.hasOwn(ORGA_ABBR, orga) ? ORGA_ABBR[orga] : orga;
+}
+
+/** Anzeigename im Kartenkopf: `BPM/<repo>`, `ICO/<repo>`; unbekannte Orga oder Repo ohne „/“ unverändert (SF-14 AK-1–AK-3). */
+export function repoLabel(repo: string): string {
+  const orga = orgaOf(repo);
+  return orga === repo ? repo : orgaAbbr(orga) + repo.slice(orga.length);
+}
+
 function prCard(lang: Lang, c: RepoPrCard, devLinks: Record<string, string>): string {
-  const open = c.status === "ok" ? `<span class="count">${escapeHtml(t(lang, "prs.open", { count: c.prs.length }))}</span>` : "";
+  // SF-14 AK-5/AK-6: nur bei „ok“ ein Badge mit der nackten Zahl (auch 0); „N offen“ bleibt als Tooltip/Screenreader-Text.
+  const count = c.status === "ok" ? escapeHtml(t(lang, "prs.open", { count: c.prs.length })) : "";
+  const open = c.status === "ok"
+    ? `<span class="badge-count" aria-label="${count}" title="${count}">${c.prs.length}</span>` : "";
   const dev = Object.hasOwn(devLinks, c.repo) && isHttpUrl(devLinks[c.repo])
     ? `<a class="dev-link" href="${escapeHtml(devLinks[c.repo])}"${NEW_TAB}>${escapeHtml(t(lang, "dev.open"))}</a>` : "";
-  const head = `<header><h3>${escapeHtml(c.repo)}</h3>${open}${dev}</header>`;
+  const head = `<header><h3 title="${escapeHtml(c.repo)}">${escapeHtml(repoLabel(c.repo))}</h3>${dev}${open}</header>`;
   let body: string;
   if (c.status === "pending") body = `<p class="empty">${escapeHtml(t(lang, "prs.pending"))}</p>`;
   else if (c.status === "error") {
@@ -708,9 +734,9 @@ th, td { text-align: left; padding: .3rem .8rem; border-bottom: 1px solid var(--
 .pr-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 22rem), 1fr)); gap: 1rem; }
 .pr-card { border: 1px solid var(--line); border-radius: 12px; padding: 1.15rem 1.2rem 1.3rem; background: var(--surface); min-width: 0; }
 .pr-card.error { border-color: var(--warn); background: var(--warn-bg); }
-.pr-card header { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: .5rem; }
-.pr-card h3 { margin: 0; font-family: 'Big Shoulders Display', system-ui, sans-serif; font-size: 1.35rem; font-weight: 700; letter-spacing: .01em; line-height: 1.15; overflow-wrap: anywhere; }
-.pr-card .count { font-family: 'IBM Plex Mono', system-ui, sans-serif; color: var(--ink-dim); font-size: .85rem; white-space: nowrap; }
+.pr-card header { display: flex; align-items: center; gap: .5rem; }
+.pr-card h3 { margin: 0; font-family: 'Big Shoulders Display', system-ui, sans-serif; font-size: 1.35rem; font-weight: 700; letter-spacing: .01em; line-height: 1.15; flex: 1 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pr-card .badge-count { font-family: 'IBM Plex Mono', system-ui, sans-serif; display: inline-block; flex-shrink: 0; min-width: 1.6rem; padding: .2rem .5rem; box-sizing: border-box; border-radius: 999px; background: var(--accent); color: var(--bg); font-size: .85rem; font-weight: 600; line-height: 1.2; text-align: center; white-space: nowrap; }
 .pr-card ul { list-style: none; margin: .5rem 0 0; padding: 0; }
 .pr-card li { font-family: 'IBM Plex Mono', system-ui, sans-serif; padding: .3rem 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
 .pr-card li:first-child { border-top: 0; }

@@ -11,7 +11,7 @@ import { execFileSync } from "node:child_process";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  boardUrl, createJobSource, createOwnerType, createPrSource, fetchOpenPrs, inspectFactoryContainers, PR_FETCH_TIMEOUT_MS, METRICS_TAIL_BYTES, readBuildInfo, readDevLinks, readTail, recentRuns, renderStatusPage, startStatusServer, STATUS_DOCKER_TIMEOUT_MS, statusPort,
+  boardUrl, createJobSource, createOwnerType, createPrSource, createRunnerSource, fetchOrgRunner, RUNNER_FETCH_TIMEOUT_MS, fetchOpenPrs, inspectFactoryContainers, PR_FETCH_TIMEOUT_MS, METRICS_TAIL_BYTES, readBuildInfo, readDevLinks, readTail, recentRuns, renderStatusPage, startStatusServer, STATUS_DOCKER_TIMEOUT_MS, statusPort,
 } from "./status.ts";
 import { createSidecar } from "./sidecar.ts";
 
@@ -44,6 +44,9 @@ export type Config = {
   /** Hostname der Statusseite im Tailnet (eigener Tailscale-Node, nur mit TS_AUTHKEY in secrets.env). Standard: bpm-software-factory.
    *  Muss im Tailnet eindeutig sein: Der Standard gilt nur für den Einzelbetrieb, jede weitere Factory braucht einen eigenen Wert. */
   statusHost?: string;
+  /** Self-hosted GitHub Actions Runner, dessen Zustand die Statusseite unter /runner.json meldet (SF-15, #63).
+   *  Ohne Angabe: "state": "not-configured". */
+  selfHostedRunner?: { org: string; name: string };
 };
 
 type Comment = { author: { login: string } | null; body: string; createdAt: string };
@@ -940,8 +943,13 @@ async function main() {
     const tickPrs = () => { prs.tick().catch((e) => log("status:prs-error", { error: String(e) })); };
     tickPrs();
     setInterval(tickPrs, PR_TICK_INTERVAL_MS);
+    // Runner-Health-Check (SF-15, #63): GitHub-API mit dem Host-Token über gh, Ergebnis kurz zwischengespeichert.
+    const runner = createRunnerSource({
+      config: () => cfg.selfHostedRunner,
+      fetch: (org, name) => fetchOrgRunner((args) => run(["gh", ...args], { timeoutMs: RUNNER_FETCH_TIMEOUT_MS }), org, name),
+    });
     startStatusServer({
-      port: statusPort(cfg), log,
+      port: statusPort(cfg), log, runner,
       render: async (lang) => renderStatusPage({
         ...(await jobs()), board: boardUrl(cfg.project, ownerType?.current(cfg.project?.owner)),
         recent: recentRuns(readTail(join(cfg.dataDir, "metrics.jsonl"), METRICS_TAIL_BYTES), Date.now()),

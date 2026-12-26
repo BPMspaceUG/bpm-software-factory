@@ -312,23 +312,22 @@ export function createJobSource(opts: { inspect: () => Promise<InspectedContaine
   const now = opts.now ?? Date.now;
   let last: { jobs: JobRow[]; updatedAt: number } | null = null;
   return async (): Promise<JobSnapshot> => {
-    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const containers = await Promise.race([
-        opts.inspect(),
-        new Promise<never>((_, reject) => {
-          timer = setTimeout(() => reject(new Error("Zeitlimit")), opts.timeoutMs ?? STATUS_DOCKER_TIMEOUT_MS);
-        }),
-      ]);
+      const containers = await withTimeout(opts.inspect(), opts.timeoutMs ?? STATUS_DOCKER_TIMEOUT_MS);
       const t = now();
       last = { jobs: jobRows(containers, t), updatedAt: t };
       return { ...last, stale: false };
     } catch {
       return { jobs: last?.jobs ?? [], updatedAt: last?.updatedAt ?? null, stale: true };
-    } finally {
-      clearTimeout(timer);
     }
   };
+}
+
+/** Wartet höchstens ms auf p, sonst Fehler "Zeitlimit". Der Timer wird in jedem Fall aufgeräumt. */
+function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([p, new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("Zeitlimit")), ms); })])
+    .finally(() => clearTimeout(timer));
 }
 
 // --- PR-Dashboard (SF-7, #29) ---
@@ -764,7 +763,7 @@ export const RUNNER_FETCH_TIMEOUT_MS = 10_000;
 export const RUNNER_JSON_PATH = "/runner.json";
 
 export class RunnerNotFoundError extends Error {
-  constructor() { super("runner not found"); }
+  constructor() { super("Runner nicht gefunden"); }
 }
 
 /** Fragt GET /orgs/{org}/actions/runners und liefert den Runner mit exakt diesem Namen. Wirft RunnerNotFoundError,
@@ -780,11 +779,9 @@ export async function fetchOrgRunner(gh: (args: string[]) => Promise<string>, or
 function unknownReason(err: unknown): string {
   if (err instanceof RunnerNotFoundError) return "runner not found";
   const msg = String(err instanceof Error ? err.message : err);
-  if (msg === "timeout") return "timeout";
-  const http = /HTTP (\d{3})/.exec(msg);
-  if (http) return `github api error (HTTP ${http[1]})`;
   if (/Zeitlimit/.test(msg)) return "timeout";
-  return "source error";
+  const http = /HTTP (\d{3})/.exec(msg);
+  return http ? `github api error (HTTP ${http[1]})` : "source error";
 }
 
 /** Liefert den Runner-Zustand. Ohne Config not-configured, ohne die Quelle zu fragen. Das Ergebnis (auch unknown) gilt
@@ -792,19 +789,16 @@ function unknownReason(err: unknown): string {
 export function createRunnerSource(opts: {
   config: () => SelfHostedRunnerConfig | undefined;
   fetch: (org: string, name: string) => Promise<OrgRunner>;
-  timeoutMs?: number; cacheMs?: number; now?: () => number;
+  timeoutMs?: number; cacheMs?: number; now?: () => number; log?: Log;
 }) {
   const now = opts.now ?? Date.now;
   const cacheMs = opts.cacheMs ?? RUNNER_CACHE_MS;
   let cached: { key: string; at: number; result: Promise<RunnerStatus> } | null = null;
+  let lastError: string | null = null;
 
-  async function check(org: string, name: string): Promise<RunnerStatus> {
-    let timer: ReturnType<typeof setTimeout> | undefined;
+  async function query(org: string, name: string): Promise<RunnerStatus> {
     try {
-      const r = await Promise.race([
-        opts.fetch(org, name),
-        new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("timeout")), opts.timeoutMs ?? RUNNER_FETCH_TIMEOUT_MS); }),
-      ]);
+      const r = await withTimeout(opts.fetch(org, name), opts.timeoutMs ?? RUNNER_FETCH_TIMEOUT_MS);
       const checkedAt = new Date(now()).toISOString();
       if ((r?.status !== "online" && r?.status !== "offline") || typeof r.busy !== "boolean") {
         return { state: "unknown", reason: "invalid response", name, org, checkedAt };
@@ -812,9 +806,16 @@ export function createRunnerSource(opts: {
       return { state: r.status, busy: r.busy, name, org, checkedAt };
     } catch (err) {
       return { state: "unknown", reason: unknownReason(err), name, org, checkedAt: new Date(now()).toISOString() };
-    } finally {
-      clearTimeout(timer);
     }
+  }
+
+  /** Wie status:prs-error: einmal pro Meldung loggen. Geloggt wird nur der kurze Grund, nie der Fehlertext der Quelle. */
+  async function check(org: string, name: string): Promise<RunnerStatus> {
+    const status = await query(org, name);
+    const error = status.state === "unknown" ? status.reason : null;
+    if (error && error !== lastError) opts.log?.("status:runner-error", { org, name, error });
+    lastError = error;
+    return status;
   }
 
   return (): Promise<RunnerStatus> => {
@@ -836,8 +837,9 @@ export function startStatusServer(opts: { port: number; render: (lang: Lang) => 
   const server = createServer((req, res) => {
     if (req.method !== "GET" && req.method !== "HEAD") { res.writeHead(405).end(); return; }
     if ((req.url ?? "/").split("?")[0] === RUNNER_JSON_PATH) {
+      // createRunnerSource wirft nie, daher kein eigener Fehlerzweig.
       const runner: Promise<RunnerStatus> = opts.runner ? opts.runner() : Promise.resolve({ state: "not-configured" });
-      runner.catch((): RunnerStatus => ({ state: "unknown", reason: "source error", name: "", org: "", checkedAt: new Date().toISOString() })).then((status) =>
+      runner.then((status) =>
         res.writeHead(200, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" }).end(JSON.stringify(status)));
       return;
     }

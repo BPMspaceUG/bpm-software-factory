@@ -1123,6 +1123,23 @@ test("Runner: fehlerhafte Ergebnisse werden ebenfalls nur kurz gehalten", async 
   assert.equal(calls, 2);
 });
 
+test("Runner: Fehler werden als status:runner-error geloggt, gleiche Meldung nur einmal und ohne Geheimnisse", async () => {
+  let t = T0, fail = true;
+  const logged: [string, Record<string, unknown> | undefined][] = [];
+  const source = createRunnerSource({
+    config: () => RUNNER_CFG, now: () => t, cacheMs: 1_000, log: (event, data) => { logged.push([event, data]); },
+    fetch: async () => { if (fail) throw new Error("gh api: HTTP 403 (token ghp_SECRET123)"); return { status: "online", busy: false }; },
+  });
+  await source(); t += 1_000; await source();
+  assert.deepEqual(logged.map(([e]) => e), ["status:runner-error"]);
+  assert.equal(logged[0][1]?.org, RUNNER_CFG.org);
+  assert.equal(logged[0][1]?.name, RUNNER_CFG.name);
+  assert.doesNotMatch(JSON.stringify(logged), /SECRET|ghp_/);
+  fail = false; t += 1_000; await source();
+  fail = true; t += 1_000; await source();
+  assert.equal(logged.length, 2, "nach Erfolg wird derselbe Fehler wieder gemeldet");
+});
+
 test("fetchOrgRunner: fragt orgs/{org}/actions/runners und sucht den Runner mit exaktem Namen", async () => {
   let args: string[] = [];
   const gh = async (a: string[]) => {

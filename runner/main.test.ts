@@ -455,3 +455,36 @@ test("loadConfig: ungültige CPU-Grenze führt zu Log-Eintrag und Standardverhal
   writeFileSync(file, JSON.stringify({ repos: [], containerCpus: "1.5" }));
   assert.equal(loadConfig(file).containerCpus, 1.5);
 });
+
+test("loadConfig: ungültige CPU-Grenze wird nur einmal pro Wert geloggt, nicht bei jedem Takt", (t) => {
+  const file = join(tmp(), "config.json");
+  const logged: string[] = [];
+  const m = t.mock.method(console, "log", (line: string) => { logged.push(line); });
+  const invalid = () => logged.filter((l) => l.includes("config:invalid") && l.includes("containerCpus")).length;
+  const load = (containerCpus: unknown) => { writeFileSync(file, JSON.stringify({ repos: [], containerCpus })); return loadConfig(file); };
+  load("kaputt-1"); load("kaputt-1"); load("kaputt-1");
+  assert.equal(invalid(), 1);
+  load("kaputt-2");
+  assert.equal(invalid(), 2);
+  load(2); load("kaputt-2");
+  m.mock.restore();
+  assert.equal(invalid(), 3, "nach einem gültigen Wert wird derselbe Fehler wieder gemeldet");
+});
+
+test("loadConfig: fehlerhafter selfHostedRunner wird (einmal) geloggt und gilt als nicht konfiguriert", (t) => {
+  const file = join(tmp(), "config.json");
+  const bads = ["ico-runner-1", null, [], { org: "acme" }, { name: "r1" }, { org: "", name: "r1" }, { org: "acme", name: " " }, { org: 1, name: "r1" }];
+  for (const bad of bads) {
+    writeFileSync(file, JSON.stringify({ repos: [], selfHostedRunner: bad }));
+    const logged: string[] = [];
+    const m = t.mock.method(console, "log", (line: string) => { logged.push(line); });
+    const first = loadConfig(file);
+    const second = loadConfig(file);
+    m.mock.restore();
+    assert.equal(first.selfHostedRunner, undefined, `Wert ${JSON.stringify(bad)}`);
+    assert.equal(second.selfHostedRunner, undefined, `Wert ${JSON.stringify(bad)}`);
+    assert.equal(logged.filter((l) => l.includes("config:invalid") && l.includes("selfHostedRunner")).length, 1, `Wert ${JSON.stringify(bad)}`);
+  }
+  writeFileSync(file, JSON.stringify({ repos: [], selfHostedRunner: { org: "acme", name: "r1" } }));
+  assert.deepEqual(loadConfig(file).selfHostedRunner, { org: "acme", name: "r1" });
+});

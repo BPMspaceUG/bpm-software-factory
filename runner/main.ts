@@ -11,7 +11,7 @@ import { execFileSync } from "node:child_process";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  boardUrl, createJobSource, createOwnerType, createPrSource, createRunnerSource, fetchOrgRunner, RUNNER_FETCH_TIMEOUT_MS, fetchOpenPrs, inspectFactoryContainers, PR_FETCH_TIMEOUT_MS, METRICS_TAIL_BYTES, readBuildInfo, readDevLinks, readTail, recentRuns, renderStatusPage, startStatusServer, STATUS_DOCKER_TIMEOUT_MS, statusPort,
+  boardUrl, createJobSource, createOwnerType, createPrSource, createRunnerSource, fetchOrgRunner, RUNNER_FETCH_TIMEOUT_MS, fetchOpenPrs, inspectFactoryContainers, PR_FETCH_TIMEOUT_MS, METRICS_TAIL_BYTES, readBuildInfo, readDevLinks, readTail, recentRuns, renderStatusPage, type SelfHostedRunnerConfig, startStatusServer, STATUS_DOCKER_TIMEOUT_MS, statusPort,
 } from "./status.ts";
 import { createSidecar } from "./sidecar.ts";
 
@@ -49,7 +49,7 @@ export type Config = {
   statusHost?: string;
   /** Self-hosted GitHub Actions Runner, dessen Zustand die Statusseite unter /runner.json meldet (SF-15, #63).
    *  Ohne Angabe: "state": "not-configured". */
-  selfHostedRunner?: { org: string; name: string };
+  selfHostedRunner?: SelfHostedRunnerConfig;
 };
 
 type Comment = { author: { login: string } | null; body: string; createdAt: string };
@@ -88,15 +88,30 @@ function log(event: string, data: Record<string, unknown> = {}) {
   console.log(JSON.stringify({ t: new Date().toISOString(), event, ...data }));
 }
 
+/** Zuletzt geloggter ungültiger Wert pro Config-Schlüssel. loadConfig läuft bei jedem Takt, gemeldet wird nur eine Änderung. */
+const lastInvalid = new Map<string, string>();
+
+/** Entfernt einen ungültigen Schlüssel aus der Config und loggt ihn, wenn der Wert neu ist. */
+function dropInvalid(c: Record<string, unknown>, key: string, hint: string) {
+  const value = JSON.stringify(c[key]);
+  if (lastInvalid.get(key) !== value) log("config:invalid", { key, value: c[key], hint });
+  lastInvalid.set(key, value);
+  delete c[key];
+}
+
+const nonEmpty = (v: unknown) => typeof v === "string" && v.trim() !== "";
+
 export function loadConfig(path = CONFIG_PATH): Config {
   const c = JSON.parse(readFileSync(path, "utf8"));
   if ("containerCpus" in c) {
     const cpus = typeof c.containerCpus === "number" || (typeof c.containerCpus === "string" && c.containerCpus.trim()) ? Number(c.containerCpus) : NaN;
-    if (Number.isFinite(cpus) && cpus > 0) c.containerCpus = cpus;
-    else {
-      log("config:invalid", { key: "containerCpus", value: c.containerCpus, hint: "Positive Zahl erwartet, z. B. 1.5. Agent-Container laufen ohne CPU-Grenze." });
-      delete c.containerCpus;
-    }
+    if (Number.isFinite(cpus) && cpus > 0) { c.containerCpus = cpus; lastInvalid.delete("containerCpus"); }
+    else dropInvalid(c, "containerCpus", "Positive Zahl erwartet, z. B. 1.5. Agent-Container laufen ohne CPU-Grenze.");
+  }
+  if ("selfHostedRunner" in c) {
+    const r = c.selfHostedRunner;
+    if (r && typeof r === "object" && !Array.isArray(r) && nonEmpty(r.org) && nonEmpty(r.name)) lastInvalid.delete("selfHostedRunner");
+    else dropInvalid(c, "selfHostedRunner", 'Erwartet { "org": "<GitHub-Organisation>", "name": "<Runner-Name>" }. /runner.json meldet not-configured.');
   }
   return {
     label: "factory", maxParallel: 2, model: "opus", workflow: "starter-kit", pollSeconds: 60,
@@ -957,7 +972,7 @@ async function main() {
     setInterval(tickPrs, PR_TICK_INTERVAL_MS);
     // Runner-Health-Check (SF-15, #63): GitHub-API mit dem Host-Token über gh, Ergebnis kurz zwischengespeichert.
     const runner = createRunnerSource({
-      config: () => cfg.selfHostedRunner,
+      config: () => cfg.selfHostedRunner, log,
       fetch: (org, name) => fetchOrgRunner((args) => run(["gh", ...args], { timeoutMs: RUNNER_FETCH_TIMEOUT_MS }), org, name),
     });
     startStatusServer({

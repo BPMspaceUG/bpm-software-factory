@@ -82,6 +82,25 @@ Der Runner zeigt auf dem Server unter `http://127.0.0.1:3900/` eine Statusseite 
 
 Der Port kommt aus `statusPort` in der Config (Standard `3900`, nicht im Bereich der Vorschau-Ports `4000+Slot`). Der Server ist nur an `127.0.0.1` gebunden, von außen also nicht erreichbar. Von deinem Rechner aus z. B. per SSH-Tunnel: `ssh -L 3900:127.0.0.1:3900 root@DEINE-IP`. Ist der Port belegt, schreibt der Runner `status:error` ins Log und arbeitet ohne Statusseite weiter.
 
+### Runner-Health-Check (`/runner.json`)
+
+Unter `http://127.0.0.1:3900/runner.json` meldet der Statusserver den Zustand des self-hosted GitHub Actions Runners maschinenlesbar (für taildash): immer HTTP 200, `content-type: application/json`, `cache-control: no-store`. Alle anderen Pfade liefern weiter die Statusseite. Der Runner steht optional in der Config:
+
+```json
+"selfHostedRunner": { "org": "International-Certification-Org", "name": "ico-runner-1" }
+```
+
+Mögliche Zustände im Feld `state`:
+
+| `state` | Bedeutung | weitere Felder |
+|---|---|---|
+| `not-configured` | kein `selfHostedRunner` in der Config | – |
+| `online` | Runner ist bei GitHub verbunden | `busy` (true = führt gerade einen Job aus), `name`, `org`, `checkedAt` |
+| `offline` | Runner ist registriert, aber nicht verbunden | `busy`, `name`, `org`, `checkedAt` |
+| `unknown` | Abfrage fehlgeschlagen (Fehler, Zeitlimit 10 s, HTTP 403, Runner nicht gefunden, unbrauchbare Antwort) | `reason` (kurz, ohne Token), `name`, `org`, `checkedAt` |
+
+Der Runner fragt dafür `GET /orgs/{org}/actions/runners` über `gh` mit dem Token des Hosts (braucht Lesezugriff auf die Org-Runner, sonst `unknown` mit HTTP 403). Das Ergebnis wird 30 Sekunden zwischengespeichert, häufige Abfragen treffen die GitHub-API also nicht jedes Mal.
+
 ### Statusseite im Tailnet
 
 Steht ein Tailscale-Auth-Key als `TS_AUTHKEY=tskey-auth-...` in `/etc/software-factory/secrets.env`, startet der Runner den Container `sf-status-ts` (Image `tailscale/tailscale`). Er meldet sich als eigener Node mit dem Hostnamen aus `statusHost` im Tailnet an. Die Statusseite ist dann ohne Login unter `http://<statusHost>.<tailnet>.ts.net/` erreichbar (MagicDNS muss im Tailnet an sein), aber nur im Tailnet, ohne Funnel. Ohne `TS_AUTHKEY` schreibt der Runner `status:tailscale-skipped` ins Log und arbeitet normal weiter.

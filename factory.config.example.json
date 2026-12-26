@@ -25,5 +25,6 @@
   "tailnetHost": "AUTO",
   "improve": {
     "everyDays": 0
-  }
+  },
+  "_selfHostedRunner": "Optional: self-hosted GitHub Actions Runner, dessen Zustand die Statusseite unter /runner.json meldet (org = GitHub-Organisation, name = Runner-Name). Ohne Eintrag meldet /runner.json \"not-configured\"."
 }

@@ -5,7 +5,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import {
-  boardUrl, createJobSource, formatRuntime, readDevLinks, createPrSource, fetchOpenPrs, langFromUrl, parseLang, readBuildInfo, t, TRANSLATIONS, createOwnerType, DEFAULT_STATUS_PORT, inspectFactoryContainers, jobRows, readTail, RECENT_MAX_ROWS, recentRuns, renderStatusPage, STATUS_REFRESH_SECONDS, startStatusServer, statusPort,
+  boardUrl, createJobSource, formatRuntime, readDevLinks, createPrSource, fetchOpenPrs, langFromUrl, parseLang, readBuildInfo, t, TRANSLATIONS, createOwnerType, DEFAULT_STATUS_PORT, inspectFactoryContainers, jobRows, readTail, RECENT_MAX_ROWS, recentRuns, renderStatusPage, STATUS_REFRESH_SECONDS, startStatusServer, statusPort, createRunnerSource, fetchOrgRunner, RunnerNotFoundError,
 } from "./status.ts";
 import type { AddressInfo } from "node:net";
 import { once } from "node:events";
@@ -1045,4 +1045,133 @@ test("Seite: externe Links (Issue, PR, Board, DEV) öffnen in neuem Tab, Sprachu
   for (const a of external) assert.ok(a.includes(blank), `ohne neuen Tab: ${a}`);
   assert.equal(internal.length, 3, "EN, DE und Logo");
   for (const a of internal) assert.doesNotMatch(a, /target=/, `intern im selben Tab: ${a}`);
+});
+
+// --- Runner-Health-Check (SF-15, #63) ---
+
+const RUNNER_CFG = { org: "International-Certification-Org", name: "ico-runner-1" };
+const T0 = Date.parse("2026-12-26T10:00:00Z");
+
+test("Runner: ohne Config meldet die Quelle not-configured und fragt GitHub nie", async () => {
+  let calls = 0;
+  const source = createRunnerSource({ config: () => undefined, fetch: async () => { calls++; return { status: "online", busy: false }; } });
+  assert.deepEqual(await source(), { state: "not-configured" });
+  assert.equal(calls, 0);
+});
+
+test("Runner: online/frei, online/beschäftigt und offline mit Name und Abfragezeitpunkt", async () => {
+  const cases = [
+    [{ status: "online", busy: false }, { state: "online", busy: false }],
+    [{ status: "online", busy: true }, { state: "online", busy: true }],
+    [{ status: "offline", busy: false }, { state: "offline", busy: false }],
+  ] as const;
+  for (const [runner, expected] of cases) {
+    const source = createRunnerSource({ config: () => RUNNER_CFG, fetch: async () => runner, now: () => T0 });
+    assert.deepEqual(await source(), { ...expected, name: "ico-runner-1", org: "International-Certification-Org", checkedAt: "2026-12-26T10:00:00.000Z" });
+  }
+});
+
+test("Runner: Fehler, 403, nicht gefunden und Unbrauchbares ergeben unknown mit kurzem Grund ohne Geheimnisse", async () => {
+  const cases: [() => Promise<any>, RegExp][] = [
+    [async () => { throw new Error("gh api: HTTP 403: Resource not accessible by integration (token ghp_SECRET123)"); }, /403/],
+    [async () => { throw new RunnerNotFoundError(); }, /not found/],
+    [async () => { throw new Error("gh api: connect ECONNREFUSED ghp_SECRET123"); }, /error/],
+    [async () => ({ status: "weird", busy: "x" }), /invalid/],
+  ];
+  for (const [fetch, reason] of cases) {
+    const source = createRunnerSource({ config: () => RUNNER_CFG, fetch, now: () => T0 });
+    const r: any = await source();
+    assert.equal(r.state, "unknown");
+    assert.equal(r.name, "ico-runner-1");
+    assert.equal(r.checkedAt, "2026-12-26T10:00:00.000Z");
+    assert.match(r.reason, reason);
+    assert.doesNotMatch(JSON.stringify(r), /SECRET|ghp_/);
+    assert.ok(r.reason.length <= 80);
+  }
+});
+
+test("Runner: hängt die Quelle, kommt nach dem Zeitlimit unknown/timeout", async () => {
+  const source = createRunnerSource({ config: () => RUNNER_CFG, fetch: () => new Promise(() => {}), timeoutMs: 20 });
+  const r: any = await source();
+  assert.equal(r.state, "unknown");
+  assert.match(r.reason, /timeout/);
+});
+
+test("Runner: das Ergebnis wird kurz zwischengespeichert, gleichzeitige Abfragen teilen sich einen GitHub-Aufruf", async () => {
+  let t = T0, calls = 0;
+  const source = createRunnerSource({
+    config: () => RUNNER_CFG, now: () => t, cacheMs: 30_000,
+    fetch: async () => { calls++; return { status: "online", busy: calls > 1 }; },
+  });
+  await Promise.all([source(), source()]);
+  assert.equal(calls, 1);
+  t += 29_000;
+  assert.equal(((await source()) as any).busy, false);
+  assert.equal(calls, 1);
+  t += 2_000;
+  assert.equal(((await source()) as any).busy, true);
+  assert.equal(calls, 2);
+});
+
+test("Runner: fehlerhafte Ergebnisse werden ebenfalls nur kurz gehalten", async () => {
+  let t = T0, calls = 0;
+  const source = createRunnerSource({ config: () => RUNNER_CFG, now: () => t, cacheMs: 10_000, fetch: async () => { calls++; throw new Error("x"); } });
+  await source(); await source();
+  assert.equal(calls, 1);
+  t += 10_000;
+  await source();
+  assert.equal(calls, 2);
+});
+
+test("fetchOrgRunner: fragt orgs/{org}/actions/runners und sucht den Runner mit exaktem Namen", async () => {
+  let args: string[] = [];
+  const gh = async (a: string[]) => {
+    args = a;
+    return JSON.stringify({ total_count: 2, runners: [
+      { name: "ico-runner-10", status: "offline", busy: false },
+      { name: "ico-runner-1", status: "online", busy: true, labels: [] },
+    ] });
+  };
+  assert.deepEqual(await fetchOrgRunner(gh, RUNNER_CFG.org, RUNNER_CFG.name), { status: "online", busy: true });
+  assert.equal(args[0], "api");
+  assert.match(args[1], /^orgs\/International-Certification-Org\/actions\/runners\?/);
+  await assert.rejects(fetchOrgRunner(gh, RUNNER_CFG.org, "fehlt"), RunnerNotFoundError);
+});
+
+test("Server: /runner.json liefert JSON, alle anderen Pfade weiter die HTML-Statusseite", async () => {
+  const server = startStatusServer({
+    port: 0, render: async () => "<p>seite</p>", log: () => {},
+    runner: createRunnerSource({ config: () => RUNNER_CFG, fetch: async () => ({ status: "online", busy: false }), now: () => T0 }),
+  });
+  await once(server, "listening");
+  const { port } = server.address() as AddressInfo;
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/runner.json`);
+    assert.equal(res.status, 200);
+    assert.match(res.headers.get("content-type") ?? "", /^application\/json/);
+    assert.equal(res.headers.get("cache-control"), "no-store");
+    assert.deepEqual(await res.json(), { state: "online", busy: false, name: "ico-runner-1", org: "International-Certification-Org", checkedAt: "2026-12-26T10:00:00.000Z" });
+    for (const path of ["/", "/?lang=en", "/runner", "/runner.json/x"]) {
+      const page = await fetch(`http://127.0.0.1:${port}${path}`);
+      assert.match(page.headers.get("content-type") ?? "", /text\/html/, path);
+      assert.equal(await page.text(), "<p>seite</p>");
+    }
+  } finally {
+    server.close();
+  }
+});
+
+test("Server: /runner.json ohne Runner-Quelle oder Config meldet not-configured", async () => {
+  for (const runner of [undefined, createRunnerSource({ config: () => undefined, fetch: async () => { throw new Error("nie"); } })]) {
+    const server = startStatusServer({ port: 0, render: async () => "x", log: () => {}, runner });
+    await once(server, "listening");
+    const { port } = server.address() as AddressInfo;
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/runner.json?x=1`);
+      assert.equal(res.status, 200);
+      assert.deepEqual(await res.json(), { state: "not-configured" });
+    } finally {
+      server.close();
+    }
+  }
 });

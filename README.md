@@ -135,6 +135,27 @@ Die Factory startet die **unveränderte, offizielle Claude Code CLI** auf deinem
 - Für Teams oder wenn du die Factory als Dienst für andere betreibst: `ANTHROPIC_API_KEY` verwenden ([Legal and Compliance](https://code.claude.com/docs/en/legal-and-compliance)).
 - Stand: November 2026. Anthropic kann die Regeln ändern, prüf die verlinkte Doku.
 
+## Self-hosted Runner für International-Certification-Org-Repos
+
+Repos der Organisation `International-Certification-Org` können ihre GitHub-Actions-Jobs auf einem self-hosted Runner auf dem Factory-Rechner laufen lassen statt auf GitHub-gehosteten Runnern. Voraussetzung ist die Installation und Registrierung des Runners in [BPMspaceUG/bpm-lenovo-ai-lab#16](https://github.com/BPMspaceUG/bpm-lenovo-ai-lab/issues/16). Das erste Repo stellt [International-Certification-Org/ico-platform#543](https://github.com/International-Certification-Org/ico-platform/issues/543) um. `BPMspaceUG`-Repos gehören noch nicht dazu.
+
+**Umstellen:** Im Workflow `runs-on` auf die Label-Liste des Runners setzen:
+
+```yaml
+jobs:
+  test:
+    runs-on: [self-hosted, linux, x64, ico]
+    steps:
+      - uses: actions/checkout@v4
+      - run: npm ci && npm test
+```
+
+`self-hosted`, `linux` und `x64` vergibt GitHub automatisch. Das eigene Label `ico` ist eine Annahme dieser Doku. Das tatsächliche Label wird bei der Registrierung in bpm-lenovo-ai-lab#16 festgelegt. Weicht es ab, gilt das dort eingetragene.
+
+**Runner offline:** Ist der Runner oder der Rechner offline, bleibt der Job auf GitHub-Seite in der Warteschlange, bis der Runner wieder da ist. Es gibt keinen automatischen Rückfall auf GitHub-gehostete Runner. Das ist so gewollt: Ein Rückfall würde genau die Abrechnungskosten wieder erzeugen, die der Runner vermeiden soll.
+
+**Harte Regel: nur private Repos.** Nur private Repos dürfen auf den self-hosted Runner umgestellt werden. Keine öffentlichen Repos, keine Jobs aus Fork-PRs. Grund: Ein Workflow-Job führt beliebigen Code aus dem Repo bzw. dem PR auf dem Factory-Rechner aus. Bei öffentlichen Repos oder Fork-PRs könnte jeder Fremde so Code auf dem Rechner starten und an dessen Daten und Netz kommen. Die Regel wird nicht technisch erzwungen. Wer umstellt, ist dafür verantwortlich, dass das Repo privat ist.
+
 ## Sicherheit und Grenzen (Version 0.1)
 
 - Jeder Lauf hat einen eigenen Container mit Speicher- und Prozesslimit. Standard: zwei Agent-Läufe gleichzeitig (`maxParallel: 2`), passend zu 8 GB RAM.

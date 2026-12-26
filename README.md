@@ -116,6 +116,21 @@ Steht ein Tailscale-Auth-Key als `TS_AUTHKEY=tskey-auth-...` in `/etc/software-f
 - Steht in `/etc/software-factory/config.json` noch ausdrücklich `"statusHost": "software-factory"` (z. B. aus der alten Beispiel-Config), bleibt der alte Name. Eintrag entfernen oder auf `bpm-software-factory` ändern, dann `systemctl restart software-factory`.
 - Bleibt im Tailnet ein Eintrag `software-factory` offline stehen (z. B. weil der Sidecar mit frischem State neu gejoint ist), ist das erwartet. Er wird nicht automatisch gelöscht; entferne ihn einmalig von Hand in der Tailscale-Admin-Konsole.
 
+## Vorschau unter eigenem Tailnet-Namen
+
+Ist `preview` in der Config gesetzt, startet der Runner pro offenem Factory-PR eine Vorschau. Mit `TS_AUTHKEY` in `/etc/software-factory/secrets.env` und gesetztem `tailnetHost` bekommt jede Vorschau zusätzlich einen eigenen Tailscale-Node (Container `sf-preview-ts-<repo>-<issue>`, Userspace wie beim Status-Sidecar, ohne Funnel). Der Vorschau-Kommentar im PR nennt dann nur `http://<name>.<tailnet>.ts.net`, ohne IP und ohne Port.
+
+**Namenskonvention:** `<repo-name>-<issue>-dev`, z. B. `bpm-taildash-115-dev` für Issue 115 in `BPMspaceUG/bpm-taildash`. Nur der Repo-Name zählt (ohne Owner), in Kleinbuchstaben; alles außer `a-z` und `0-9` wird zu einem `-`. Der Name ist ein gültiges DNS-Label mit höchstens 63 Zeichen: Ist er zu lang, wird nur der Repo-Teil gekürzt, `-<issue>-dev` bleibt immer erhalten. Das Tailnet-Suffix ist alles nach dem ersten Punkt von `tailnetHost` (aus `factory-1.tail1234.ts.net` wird `tail1234.ts.net`).
+
+**Voraussetzungen:**
+- `TS_AUTHKEY` muss ein **mehrfach verwendbarer** (reusable) Auth-Key sein: Jede neue Vorschau meldet sich damit als eigener Node an. Ein Einmal-Key reicht hier nicht (für die Statusseite allein schon).
+- MagicDNS muss im Tailnet an sein, sonst löst `<name>.<tailnet>.ts.net` nicht auf.
+- `tailnetHost` in `/etc/software-factory/config.json` ist gesetzt (`setup.sh` füllt es aus Tailscale).
+
+**Ablauf:** Port 80 im Tailnet leitet auf einen nur lokalen Caddy-Port der Vorschau (`127.0.0.1:4500+Slot`, reines HTTP). Ein gesetztes Vorschau-Passwort greift dort genauso. Wird die Vorschau entfernt (PR gemergt oder geschlossen, neuer Stand, Absturz, Repo nicht mehr konfiguriert), entfernt der Runner auch den Node-Container. Labels am Node: `sf.preview-ts=1`, `sf.repo`, `sf.issue`, `sf.tailnet-host` (kein `software-factory=1`, er erscheint also nicht auf der Statusseite). Der Node-Zustand liegt im Volume `sf-preview-ts-<repo>-<issue>-state` und bleibt beim Entfernen stehen, damit ein neuer Stand denselben Node und Namen behält.
+
+**Fallback:** Ohne `TS_AUTHKEY` oder ohne verwertbares `tailnetHost` (fehlt, leer, `AUTO` oder ohne Punkt) bleibt alles wie bisher: Link aus `preview.host` bzw. `preview.domain` mit Port (`http://<host>:4000+Slot` bzw. `https://<domain>:4000+Slot`). Der Runner schreibt dann einmalig `preview:tailnet-skipped` mit dem Grund ins Log.
+
 ## Messen und verbessern
 
 Jeder Lauf wird mit Dauer, Schritten und Ergebnis in `/var/lib/software-factory/metrics.jsonl` festgehalten. Auswertung auf dem Server:

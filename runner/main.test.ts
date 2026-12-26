@@ -316,6 +316,8 @@ type Call = { cmd: string[]; stdin: string };
 const calls: Call[] = [];
 let headSha = "abc1234";
 let openIssues: any[] = [];
+/** Optionale Antworten einzelner Tests auf simulierte Aufrufe (undefined = Standardantwort oben). */
+let respond: ((cmd: string[]) => string | undefined) | null = null;
 (globalThis as any).Bun = {
   spawn(cmd: string[], opts: any) {
     const call: Call = { cmd, stdin: "" };
@@ -326,6 +328,8 @@ let openIssues: any[] = [];
     if (cmd[0] === "gh" && cmd[1] === "pr" && cmd[2] === "diff") out = "src/app/page.tsx\n";
     if (cmd[0] === "gh" && cmd[1] === "issue" && cmd[2] === "list") out = JSON.stringify(cmd.includes("open") ? openIssues : []);
     if (cmd[0] === "gh" && cmd[1] === "pr" && cmd[2] === "list") out = "[]";
+    const custom = respond?.(cmd);
+    if (custom !== undefined) out = custom;
     return {
       stdout: new Blob([out]).stream(), stderr: new Blob([""]).stream(), kill() {},
       exited: (async () => { if (opts.stdin instanceof Blob) call.stdin = await opts.stdin.text(); return 0; })(),
@@ -487,4 +491,146 @@ test("loadConfig: fehlerhafter selfHostedRunner wird (einmal) geloggt und gilt a
   }
   writeFileSync(file, JSON.stringify({ repos: [], selfHostedRunner: { org: "acme", name: "r1" } }));
   assert.deepEqual(loadConfig(file).selfHostedRunner, { org: "acme", name: "r1" });
+});
+
+// ---------- Vorschau unter eigenem Tailnet-Namen (#74) ----------
+
+import { previewTailnetName, tailnetSuffix } from "./main.ts";
+
+test("Vorschau-Name: Repo-Name + Issue + -dev, Owner zählt nicht", () => {
+  assert.equal(previewTailnetName("BPMspaceUG/bpm-taildash", 115), "bpm-taildash-115-dev");
+});
+
+test("Vorschau-Name: Großbuchstaben, Punkte, Unterstriche und Sonderzeichen werden zu Kleinbuchstaben und einfachen Bindestrichen", () => {
+  assert.equal(previewTailnetName("Org/My_Cool.App", 7), "my-cool-app-7-dev");
+  assert.equal(previewTailnetName("org/--Ä  Weird!!Repo--", 12), "weird-repo-12-dev");
+});
+
+test("Vorschau-Name: auf 63 Zeichen gekürzt, Issue-Nummer und -dev bleiben erhalten", () => {
+  const name = previewTailnetName(`org/${"a".repeat(40)}-${"b".repeat(40)}`, 123456);
+  assert.equal(name.length, 63);
+  assert.ok(name.endsWith("-123456-dev"));
+  assert.match(name, /^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/);
+  // Kürzung genau hinter einem Bindestrich: kein doppelter Bindestrich vor der Nummer
+  assert.equal(previewTailnetName(`org/${"a".repeat(57)}-zzz`, 1), `${"a".repeat(57)}-1-dev`);
+});
+
+test("Tailnet-Suffix: alles nach dem ersten Punkt von tailnetHost, sonst keins", () => {
+  assert.equal(tailnetSuffix("factory-1.tail1234.ts.net"), "tail1234.ts.net");
+  assert.equal(tailnetSuffix("factory-1.tail1234.ts.net."), "tail1234.ts.net");
+  for (const bad of [undefined, "", "AUTO", "factory-1", "factory-1."]) assert.equal(tailnetSuffix(bad), null, String(bad));
+});
+
+test("Caddy: mit Tailnet-Vorschau zusätzlich ein nur lokaler HTTP-Port pro Slot, mit demselben Login", () => {
+  const out = caddyConfig(cfg({ preview: { host: "1.2.3.4", domain: "f.example.com", password: "pw" } }), [1, 2], "$2a$hash", true);
+  for (const slot of [1, 2]) {
+    assert.match(out, new RegExp(`http://:${4500 + slot} \\{\\n  bind 127\\.0\\.0\\.1\\n  basic_auth \\{\\n    factory \\$2a\\$hash\\n  \\}\\n  reverse_proxy 127\\.0\\.0\\.1:${5000 + slot}\\n\\}`));
+  }
+  assert.doesNotMatch(caddyConfig(cfg({ preview: { host: "1.2.3.4" } }), [1], null), /:4501/);
+});
+
+/** Simulierte Welt für Vorschau-Tests: offene PRs pro Issue (sha), vorhandene Vorschau-Container. */
+const REPO = "BPMspaceUG/bpm-taildash";
+const reviewIssue = (n: number) => ({ number: n, title: "T", body: "B", url: `u${n}`, labels: [{ name: "factory:review" }], comments: [] });
+function previewWorld(o: { prs: Record<number, string>; previews?: { issue: number; sha: string; slot: number }[] }) {
+  const names = (o.previews ?? []).map((p) => ({ ...p, name: `sf-preview-bpmspaceug-bpm-taildash-${p.issue}` }));
+  respond = (cmd) => {
+    if (cmd[0] === "gh" && cmd[1] === "pr" && cmd[2] === "list") {
+      const n = Number(argAfter(cmd, "--head")!.split("/")[1]);
+      const sha = o.prs[n];
+      return JSON.stringify(sha && argAfter(cmd, "--state") === "open" ? [{ number: 100 + n, url: `https://x/pull/${100 + n}`, headRefOid: sha }] : []);
+    }
+    if (cmd[0] === "gh" && cmd[1] === "pr" && cmd[2] === "view") return JSON.stringify({ comments: [] });
+    if (cmd[0] === "gh" && cmd[1] === "auth") return "tok\n";
+    if (cmd[0] === "docker" && cmd[1] === "rm") { const i = names.findIndex((p) => p.name === cmd.at(-1)); if (i >= 0) names.splice(i, 1); }
+    if (cmd[0] === "docker" && cmd[1] === "ps" && cmd.includes("label=sf.preview=1")) return names.map((p) => p.name).join("\n");
+    if (cmd[0] === "docker" && cmd[1] === "inspect") {
+      const p = names.find((x) => x.name === cmd[2]);
+      if (p) return JSON.stringify([{ Config: { Labels: { "sf.preview": "1", "sf.repo": REPO, "sf.issue": String(p.issue), "sf.sha": p.sha, "sf.slot": String(p.slot) } },
+        State: { Running: true, StartedAt: new Date().toISOString() } }]);
+    }
+    return undefined;
+  };
+}
+async function previewTick(o: { prs: Record<number, string>; previews?: { issue: number; sha: string; slot: number }[] },
+  extra: Partial<Config> = {}, authKey: string | null = "tskey-auth-x") {
+  const saved = process.env.TS_AUTHKEY;
+  if (authKey === null) delete process.env.TS_AUTHKEY; else process.env.TS_AUTHKEY = authKey;
+  const logged: string[] = [];
+  const origLog = console.log;
+  console.log = (line: string) => { logged.push(String(line)); };
+  openIssues = Object.keys(o.prs).map((n) => reviewIssue(Number(n)));
+  previewWorld(o);
+  calls.length = 0;
+  const config = cfg({ repos: [REPO], preview: { host: "1.2.3.4" }, tailnetHost: "factory-1.tail1234.ts.net", ...extra });
+  try { await tick(config); } finally {
+    console.log = origLog; respond = null;
+    if (saved === undefined) delete process.env.TS_AUTHKEY; else process.env.TS_AUTHKEY = saved;
+  }
+  const dockerRuns = calls.filter((x) => x.cmd[0] === "docker" && x.cmd[1] === "run").map((x) => x.cmd);
+  const notice = calls.find((x) => x.cmd[0] === "gh" && x.cmd[1] === "pr" && x.cmd[2] === "comment")?.stdin ?? "";
+  const removed = calls.filter((x) => x.cmd[0] === "docker" && x.cmd[1] === "rm").map((x) => x.cmd.at(-1));
+  return { config, dockerRuns, notice, removed, logged, nodeRuns: dockerRuns.filter((c) => c.includes("tailscale/tailscale:stable")) };
+}
+const labelsOf = (cmd: string[]) => cmd.flatMap((a, i) => (cmd[i - 1] === "--label" ? [a] : []));
+const envOf = (cmd: string[]) => cmd.flatMap((a, i) => (cmd[i - 1] === "-e" ? [a] : []));
+
+test("Tailnet-Vorschau: mit TS_AUTHKEY und tailnetHost startet pro Vorschau ein Tailscale-Node mit dem Vorschau-Namen", async () => {
+  const r = await previewTick({ prs: { 31: "s1" } });
+  assert.equal(r.nodeRuns.length, 1);
+  const node = r.nodeRuns[0];
+  const name = argAfter(node, "--name")!;
+  assert.equal(name, "sf-preview-ts-bpmspaceug-bpm-taildash-31");
+  assert.ok(envOf(node).includes("TS_HOSTNAME=bpm-taildash-31-dev"));
+  assert.ok(envOf(node).includes("TS_AUTHKEY"), "Key nur als Name, Wert kommt aus der Umgebung");
+  assert.ok(!node.some((a) => a.includes("tskey-auth-x")), "Key-Wert nie in argv");
+  // Labels ordnen den Node der Vorschau zu, ohne dass Jobliste, Statusseite oder Vorschau-Liste ihn mitzählen
+  const labels = labelsOf(node);
+  for (const l of ["sf.preview-ts=1", `sf.repo=${REPO}`, "sf.issue=31"]) assert.ok(labels.includes(l), l);
+  assert.ok(!labels.includes("software-factory=1") && !labels.includes("sf.preview=1"));
+  // Eigenes State-Volume pro Vorschau
+  assert.ok(node.includes(`${name}-state:/var/lib/tailscale`));
+  // Serve: Port 80 im Tailnet → lokaler Caddy-Port der Vorschau, kein Funnel
+  const serveMount = node.find((a) => a.endsWith(":/config/serve.json:ro"))!;
+  const serve = JSON.parse(readFileSync(serveMount.split(":")[0], "utf8"));
+  assert.deepEqual(serve, { TCP: { "80": { TCPForward: "127.0.0.1:4501" } } });
+  assert.doesNotMatch(JSON.stringify(serve), /Funnel/);
+});
+
+test("Tailnet-Vorschau: Kommentar nennt genau http://<name>.<tailnet>.ts.net ohne IP und Port, mit Hinweis aufs Entfernen", async () => {
+  const r = await previewTick({ prs: { 32: "s1" } });
+  assert.ok(r.notice.includes("<!-- software-factory:preview -->"));
+  assert.match(r.notice, /\nhttp:\/\/bpm-taildash-32-dev\.tail1234\.ts\.net\n/);
+  assert.doesNotMatch(r.notice, /1\.2\.3\.4|:\d{2,5}\b/);
+  assert.match(r.notice, /Nach Merge oder Schließen des PRs wird sie entfernt/);
+});
+
+test("Tailnet-Vorschau: beim Entfernen (kein offener PR, neuer Stand) wird der Node-Container mit entfernt", async () => {
+  const gone = await previewTick({ prs: {}, previews: [{ issue: 33, sha: "s1", slot: 1 }] });
+  assert.ok(gone.removed.includes("sf-preview-bpmspaceug-bpm-taildash-33"));
+  assert.ok(gone.removed.includes("sf-preview-ts-bpmspaceug-bpm-taildash-33"));
+  const fresh = await previewTick({ prs: { 34: "s2" }, previews: [{ issue: 34, sha: "s1", slot: 1 }] });
+  assert.ok(fresh.removed.includes("sf-preview-ts-bpmspaceug-bpm-taildash-34"));
+  assert.equal(fresh.nodeRuns.length, 1, "neuer Stand bekommt wieder einen Node");
+});
+
+test("Tailnet-Vorschau: Node einer Vorschau eines nicht mehr konfigurierten Repos wird mit aufgeräumt", async () => {
+  const r = await previewTick({ prs: {}, previews: [{ issue: 35, sha: "s1", slot: 1 }] }, { repos: [] });
+  assert.ok(r.removed.includes("sf-preview-ts-bpmspaceug-bpm-taildash-35"));
+});
+
+test("Ohne TS_AUTHKEY oder ohne verwertbares tailnetHost: Kommentar wie bisher, kein Node, Hinweis nur einmal", async () => {
+  await previewTick({ prs: { 36: "s1" } }); // Tailnet aktiv: setzt den Hinweis zurück
+  const cases = [
+    await previewTick({ prs: { 37: "s1" } }, {}, null),
+    await previewTick({ prs: { 38: "s1" } }, {}, null),
+    await previewTick({ prs: { 39: "s1" } }, { tailnetHost: "AUTO" }),
+    await previewTick({ prs: { 40: "s1" } }, { tailnetHost: undefined }),
+  ];
+  for (const r of cases) {
+    assert.equal(r.nodeRuns.length, 0);
+    assert.equal(r.notice, previewNotice(r.config, "http://1.2.3.4:4001"));
+  }
+  const hints = cases.flatMap((r) => r.logged).filter((l) => l.includes("preview:tailnet-skipped"));
+  assert.equal(hints.length, 2, "einmal ohne Key, einmal ohne tailnetHost (je Grund nur einmal)");
 });

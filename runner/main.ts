@@ -13,7 +13,7 @@ import { fileURLToPath } from "node:url";
 import {
   boardUrl, createJobSource, createOwnerType, createPrSource, createRunnerSource, fetchOrgRunner, RUNNER_FETCH_TIMEOUT_MS, fetchOpenPrs, inspectFactoryContainers, PR_FETCH_TIMEOUT_MS, METRICS_TAIL_BYTES, readBuildInfo, readDevLinks, readTail, recentRuns, renderStatusPage, type SelfHostedRunnerConfig, startStatusServer, STATUS_DOCKER_TIMEOUT_MS, statusPort,
 } from "./status.ts";
-import { createSidecar } from "./sidecar.ts";
+import { createSidecar, removeTailscaleNode, startTailscaleNode, type TailscaleNode } from "./sidecar.ts";
 
 export type Config = {
   repos: string[];
@@ -47,6 +47,9 @@ export type Config = {
   /** Hostname der Statusseite im Tailnet (eigener Tailscale-Node, nur mit TS_AUTHKEY in secrets.env). Standard: bpm-software-factory.
    *  Muss im Tailnet eindeutig sein: Der Standard gilt nur für den Einzelbetrieb, jede weitere Factory braucht einen eigenen Wert. */
   statusHost?: string;
+  /** Eigener Tailnet-Hostname des Servers (z. B. factory-1.tail1234.ts.net, setup.sh füllt ihn). Das Suffix nach dem ersten Punkt
+   *  ergibt mit TS_AUTHKEY die Vorschau-Links http://<repo>-<issue>-dev.<tailnet>.ts.net (#74). */
+  tailnetHost?: string;
   /** Self-hosted GitHub Actions Runner, dessen Zustand die Statusseite unter /runner.json meldet (SF-15, #63).
    *  Ohne Angabe: "state": "not-configured". */
   selfHostedRunner?: SelfHostedRunnerConfig;
@@ -528,6 +531,11 @@ const CADDYFILE = "/etc/software-factory/Caddyfile";
 const STATUS_SERVE_FILE = "/etc/software-factory/status-serve.json"; // Serve-Konfiguration des Tailscale-Sidecars
 const PREVIEW_PORT = (slot: number) => 4000 + slot; // von außen erreichbar (mit Passwort, falls gesetzt)
 const INTERNAL_PORT = (slot: number) => 5000 + slot; // nur lokal, dahinter läuft die App
+// Nur lokal, reines HTTP mit demselben Login wie PREVIEW_PORT: Ziel des Tailscale-Nodes einer Vorschau.
+// Eigener Port, weil PREVIEW_PORT mit Domain TLS spricht und dort nach Hostname zuordnet.
+const TAILNET_PORT = (slot: number) => 4500 + slot;
+let caddyWrittenTailnet: boolean | undefined; // Tailnet-Modus, mit dem das Caddyfile zuletzt geschrieben wurde
+let tailnetHinted: string | null = null; // zuletzt geloggter Grund für den Rückfall auf IP:Port
 let caddyHash: { password: string; hash: string } | null = null; // Hash gilt nur für das Passwort, aus dem er berechnet wurde
 let caddyFresh = false; // Caddy einmal pro Runner-Start neu aufsetzen (Konfiguration kann sich geändert haben)
 let caddyWrittenFor: string | null | undefined; // Passwort (null = ohne Login), mit dem das Caddyfile zuletzt geschrieben wurde
@@ -581,6 +589,22 @@ async function listPreviews(): Promise<Preview[]> {
   return result;
 }
 
+/** Tailnet-Name einer Vorschau (#74): Repo-Name (ohne Owner) + Issue + `-dev`, nur [a-z0-9-], ein gültiges DNS-Label
+ *  (max. 63 Zeichen). Gekürzt wird nur der Repo-Teil, `-<issue>-dev` bleibt immer erhalten. */
+export function previewTailnetName(repo: string, issue: number): string {
+  const suffix = `-${issue}-dev`;
+  const base = (repo.split("/").pop() ?? "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+  const prefix = base.slice(0, 63 - suffix.length).replace(/-+$/, "");
+  return prefix ? prefix + suffix : suffix.slice(1);
+}
+
+/** Tailnet-Suffix aus `tailnetHost` (alles nach dem ersten Punkt, ohne Schlusspunkt). Kein Punkt, leer oder "AUTO" → null. */
+export function tailnetSuffix(tailnetHost: string | undefined): string | null {
+  const host = (tailnetHost ?? "").trim().replace(/\.$/, "");
+  const dot = host.indexOf(".");
+  return dot > 0 && dot < host.length - 1 ? host.slice(dot + 1) : null;
+}
+
 export const previewLink = (cfg: Config, slot: number) =>
   cfg.preview?.domain ? `https://${cfg.preview.domain}:${PREVIEW_PORT(slot)}` : `http://${cfg.preview?.host}:${PREVIEW_PORT(slot)}`;
 
@@ -604,7 +628,7 @@ export async function previewHash(cfg: Config, hashPassword = (pw: string) =>
   return caddyHash.hash;
 }
 
-export function caddyConfig(cfg: Config, slots: number[], hash: string | null): string {
+export function caddyConfig(cfg: Config, slots: number[], hash: string | null, tailnet = false): string {
   const domain = cfg.preview?.domain;
   // Mit Domain holt Caddy selbst ein Zertifikat (Ports 80 und 443 müssen erreichbar sein). Ohne Domain nur HTTP.
   const global = domain ? `{\n  admin localhost:2019\n}` : `{\n  auto_https off\n  admin localhost:2019\n}`;
@@ -613,6 +637,8 @@ export function caddyConfig(cfg: Config, slots: number[], hash: string | null): 
   const auth = previewPassword(cfg) ? `  basic_auth {\n    factory ${hash}\n  }\n` : "";
   const blocks = slots.map((slot) =>
     `${domain ? `${domain}:${PREVIEW_PORT(slot)}` : `:${PREVIEW_PORT(slot)}`} {\n${auth}  reverse_proxy 127.0.0.1:${INTERNAL_PORT(slot)}\n}`);
+  // Tailnet-Vorschau (#74): pro Slot ein nur lokaler HTTP-Port mit demselben Login, Ziel des Tailscale-Nodes
+  if (tailnet) for (const slot of slots) blocks.push(`http://:${TAILNET_PORT(slot)} {\n  bind 127.0.0.1\n${auth}  reverse_proxy 127.0.0.1:${INTERNAL_PORT(slot)}\n}`);
   if (domain) blocks.unshift(`${domain} {\n  respond "Software Factory: Vorschauen laufen auf eigenen Ports." 200\n}`);
   return `${global}\n\n${blocks.join("\n\n")}\n`;
 }
@@ -623,8 +649,10 @@ export const caddyAuthChanged = (cfg: Config, writtenFor: string | null | undefi
 async function writeCaddy(cfg: Config, previews: Preview[]) {
   if (!cfg.preview) return;
   // Passwort bei jedem Schreiben neu auswerten, damit ein Wechsel alle Slots erfasst
-  writeFileSync(CADDYFILE, caddyConfig(cfg, previews.map((p) => p.slot), await previewHash(cfg)));
+  const tailnet = previewTailnet(cfg) !== null;
+  writeFileSync(CADDYFILE, caddyConfig(cfg, previews.map((p) => p.slot), await previewHash(cfg), tailnet));
   caddyWrittenFor = previewPassword(cfg);
+  caddyWrittenTailnet = tailnet;
   const running = (await docker(["ps", "--filter", "name=^sf-caddy$", "--format", "{{.Names}}"])).trim();
   if (!running || !caddyFresh) {
     await docker(["rm", "-f", "sf-caddy"]).catch(() => {});
@@ -639,9 +667,30 @@ async function writeCaddy(cfg: Config, previews: Preview[]) {
 
 const previewDir = (cfg: Config, name: string) => join(cfg.dataDir, "previews", name);
 
-/** Entfernt Container und Quellordner einer Vorschau und loggt den Grund. */
+/** Tailnet-Suffix für Vorschau-Links, wenn Vorschauen eigene Tailscale-Nodes bekommen: nur mit TS_AUTHKEY
+ *  (aus secrets.env, wie beim Status-Sidecar) und verwertbarem `tailnetHost`. Sonst null → Link mit IP/Domain und Port. */
+export const previewTailnet = (cfg: Config, env: Record<string, string | undefined> = process.env) =>
+  env.TS_AUTHKEY ? tailnetSuffix(cfg.tailnetHost) : null;
+
+/** Tailscale-Node einer Vorschau. Labels `sf.preview-ts`, `sf.repo`, `sf.issue` (bewusst ohne `software-factory` und
+ *  `sf.preview`, damit Jobliste, Statusseite und Vorschau-Liste ihn nicht mitzählen). Eigenes State-Volume pro Vorschau:
+ *  Es bleibt beim Entfernen des Containers, so behält ein neuer Stand denselben Node und Namen (Abmelden: #75). */
+export function previewNode(cfg: Config, repo: string, issue: number): TailscaleNode {
+  const name = `sf-preview-ts-${repo.replace(/[^a-zA-Z0-9]+/g, "-").toLowerCase()}-${issue}`;
+  const host = previewTailnetName(repo, issue);
+  return {
+    name, host, stateVolume: `${name}-state`, serveFile: join(cfg.dataDir, "preview-ts", `${name}.json`),
+    labels: { "sf.preview-ts": "1", "sf.repo": repo, "sf.issue": String(issue), "sf.tailnet-host": host },
+  };
+}
+
+/** Entfernt Container, Tailscale-Node und Quellordner einer Vorschau und loggt den Grund. */
 async function removePreview(cfg: Config, p: Preview, event: "preview:stopped" | "preview:failed", reason: string) {
   await docker(["rm", "-f", p.name]).catch(() => {});
+  // Node immer mit entfernen, auch wenn der Tailnet-Modus inzwischen aus ist (sonst bliebe er verwaist stehen)
+  const node = previewNode(cfg, p.repo, p.issue);
+  await removeTailscaleNode({ docker: (a) => docker(a) }, node).catch(() => {});
+  rmSync(node.serveFile, { force: true });
   rmSync(previewDir(cfg, p.name), { recursive: true, force: true });
   log(event, { repo: p.repo, issue: p.issue, sha: p.sha, reason });
 }
@@ -664,7 +713,17 @@ async function syncPreviews(cfg: Config, repo: string, issues: Issue[]) {
   }
 
   // Auch ein reiner Passwortwechsel in der Config schreibt das Caddyfile neu (Container bleiben stehen)
-  let changed = !caddyFresh || caddyAuthChanged(cfg, caddyWrittenFor);
+  const tailnet = previewTailnet(cfg);
+  if (tailnet) tailnetHinted = null;
+  else {
+    const reason = process.env.TS_AUTHKEY ? "tailnetHost" : "TS_AUTHKEY";
+    if (tailnetHinted !== reason) log("preview:tailnet-skipped", { reason, hint: reason === "TS_AUTHKEY"
+      ? "TS_AUTHKEY in /etc/software-factory/secrets.env eintragen, damit Vorschauen eigene Tailnet-Namen bekommen"
+      : "tailnetHost in /etc/software-factory/config.json setzen (z. B. factory-1.tail1234.ts.net), damit Vorschauen eigene Tailnet-Namen bekommen" });
+    tailnetHinted = reason;
+  }
+  // Auch ein Wechsel des Tailnet-Modus (tailnetHost geändert) schreibt das Caddyfile neu
+  let changed = !caddyFresh || caddyAuthChanged(cfg, caddyWrittenFor) || caddyWrittenTailnet !== (tailnet !== null);
   // Weg mit Vorschauen ohne offenen PR, mit altem Stand oder abgestürzt
   for (const p of previews) {
     const w = wanted.get(p.issue);
@@ -714,7 +773,18 @@ async function syncPreviews(cfg: Config, repo: string, issues: Issue[]) {
       "--memory", cfg.preview.memory ?? "1500m", "--pids-limit", "2048",
       "-v", `${src}/app:/app`, "--entrypoint", "/factory/preview.sh", image]);
     changed = true;
-    const link = previewLink(cfg, slot);
+    let link = previewLink(cfg, slot);
+    // 3. Mit Tailnet: eigener Node, Port 80 im Tailnet → lokaler Caddy-Port (Login greift weiter), kein Funnel
+    if (tailnet) {
+      const node = previewNode(cfg, repo, issueNr);
+      try {
+        mkdirSync(dirname(node.serveFile), { recursive: true });
+        await startTailscaleNode({ docker: (a) => docker(a), writeFile: writeFileSync }, { ...node, port: TAILNET_PORT(slot) });
+        link = `http://${node.host}.${tailnet}`;
+      } catch (e) {
+        log("preview:tailnet-error", { repo, issue: issueNr, error: String(e) });
+      }
+    }
     log("preview:started", { repo, issue: issueNr, pr: pr.number, url: link });
 
     const key = `${repo}#${pr.number}`;

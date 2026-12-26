@@ -5,7 +5,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import {
-  boardUrl, ORGA_ABBR, orgaOf, orgaRows, ORGA_ROWS, repoLabel, createJobSource, formatRuntime, readDevLinks, createPrSource, fetchOpenPrs, langFromUrl, parseLang, orgaFilterFromUrl, parseOrgaFilter, readBuildInfo, t, TRANSLATIONS, createOwnerType, DEFAULT_STATUS_PORT, inspectFactoryContainers, jobRows, readTail, RECENT_MAX_ROWS, recentRuns, renderStatusPage, STATUS_REFRESH_SECONDS, startStatusServer, statusPort, createRunnerSource, fetchOrgRunner, RunnerNotFoundError,
+  boardUrl, ORGAS, ORGA_KEYS, orgaOf, orgaRows, repoLabel, createJobSource, formatRuntime, readDevLinks, createPrSource, fetchOpenPrs, langFromUrl, parseLang, orgaFilterFromUrl, parseOrgaFilter, readBuildInfo, t, TRANSLATIONS, createOwnerType, DEFAULT_STATUS_PORT, inspectFactoryContainers, jobRows, readTail, RECENT_MAX_ROWS, recentRuns, renderStatusPage, STATUS_REFRESH_SECONDS, startStatusServer, statusPort, createRunnerSource, fetchOrgRunner, RunnerNotFoundError,
 } from "./status.ts";
 import type { AddressInfo } from "node:net";
 import { once } from "node:events";
@@ -879,13 +879,13 @@ test("Seite: Meta-Refresh und <noscript>-Hinweis nennen 30 s, DE/EN, mit und ohn
 
 test("Seite: Button „Jetzt neu laden“/„Reload now“ steht im selben Container direkt hinter dem Countdown (AK-3)", () => {
   for (const [html, label] of [[page(), "Jetzt neu laden"], [enPage(), "Reload now"]]) {
-    assert.match(bodyOf(html), new RegExp(`<div class="refresh-bar">\\s*<p id="refresh-countdown"[^>]*>[^<]*</p>\\s*<button type="button" id="refresh-now"[^>]*>${label}</button>\\s*<noscript>[\\s\\S]*?</noscript>\\s*<nav class="orga-filter"[\\s\\S]*?</nav>\\s*</div>`));
+    assert.match(bodyOf(html), new RegExp(`<div class="refresh-bar">\\s*<p id="refresh-countdown"[^>]*>[^<]*</p>\\s*<button type="button" id="refresh-now"[^>]*>${label}</button>\\s*<noscript>[\\s\\S]*?</noscript>\\s*</div>`));
   }
 });
 
 test("Seite: ohne JavaScript steht der <noscript>-Hinweis in der Countdown-Leiste statt darunter (keine leere Leiste)", () => {
   for (const [html, hint] of [[page(), "Lädt alle 30 s neu."], [enPage(), "Reloads every 30 s."]]) {
-    assert.match(bodyOf(html), new RegExp(`<div class="refresh-bar">[\\s\\S]*?<noscript><p class="meta">${hint}</p></noscript>\\s*<nav class="orga-filter"[\\s\\S]*?</nav>\\s*</div>`));
+    assert.match(bodyOf(html), new RegExp(`<div class="refresh-bar">[\\s\\S]*?<noscript><p class="meta">${hint}</p></noscript>\\s*</div>`));
   }
 });
 
@@ -1015,7 +1015,7 @@ test("Typografie: Titel in Big Shoulders, Fließtext in Public Sans, PR-Nummern/
   const sans = "'Public Sans', system-ui, sans-serif";
   const mono = "'IBM Plex Mono', system-ui, sans-serif";
   assert.equal(family("body"), sans);
-  assert.equal(family(".pr-card h3"), display);
+  assert.equal(family(".pr-card h4"), display);
   assert.equal(family(".site-header h1"), display);
   // Die PR-Nummer ist ein Textknoten "#N" im <li> (kein eigenes Element); der PR-Titel-Link bleibt Fließtext.
   assert.equal(family(".pr-card li"), mono);
@@ -1036,8 +1036,8 @@ test("Seite: externe Links (Issue, PR, Board, DEV) öffnen in neuem Tab, Sprachu
   });
   const links = [...html.matchAll(/<a [^>]*>/g)].map((m) => m[0]);
   const blank = ` target="_blank" rel="noopener noreferrer"`;
-  const external = links.filter((a) => !/href="\?lang=/.test(a));
-  const internal = links.filter((a) => /href="\?lang=/.test(a));
+  const external = links.filter((a) => !/href="\?/.test(a));
+  const internal = links.filter((a) => /href="\?/.test(a));
   for (const href of ["github.com/acme/shop/issues/12", "github.com/acme/shop/pull/1", "github.com/orgs/acme/projects/3", "dev.example/"]) {
     assert.ok(external.some((a) => a.includes(href)), `Link fehlt: ${href}`);
   }
@@ -1202,9 +1202,10 @@ test("orgaOf: Teil vor dem ersten „/“, ohne „/“ der ganze String (EC-3)"
   assert.equal(orgaOf(""), "");
 });
 
-test("ORGA_ABBR/repoLabel: BPM und ICO gekürzt, unbekannte Orga und Repo ohne „/“ unverändert (AK-1–AK-3)", () => {
-  assert.equal(ORGA_ABBR["BPMspaceUG"], "BPM");
-  assert.equal(ORGA_ABBR["International-Certification-Org"], "ICO");
+test("ORGAS/repoLabel: BPM und ICO gekürzt, unbekannte Orga und Repo ohne „/“ unverändert (AK-1–AK-3)", () => {
+  assert.deepEqual(ORGAS.map((o) => [o.key, o.abbr, o.owner]), [
+    ["ico", "ICO", "International-Certification-Org"], ["mitsm", "MITSM", null], ["bpm", "BPM", "BPMspaceUG"],
+  ]);
   assert.equal(repoLabel("BPMspaceUG/bpm-software-factory"), "BPM/bpm-software-factory");
   assert.equal(repoLabel("International-Certification-Org/ico-web"), "ICO/ico-web");
   assert.equal(repoLabel("acme/shop"), "acme/shop");
@@ -1221,21 +1222,22 @@ test("Seite: Kartenkopf zeigt BPM/…, ICO/…, unbekannte Orga voll; data-repo 
       { repo: "lonely", status: "ok", prs: [] },
     ],
   });
-  const h3 = (repo: string) => card(html, repo).match(/<h3[^>]*>([^<]*)<\/h3>/)?.[1];
-  assert.equal(h3("BPMspaceUG/bpm-software-factory"), "BPM/bpm-software-factory");
-  assert.equal(h3("International-Certification-Org/ico-web"), "ICO/ico-web");
-  assert.equal(h3("acme/shop"), "acme/shop");
-  assert.equal(h3("lonely"), "lonely");
-  assert.match(card(html, "BPMspaceUG/bpm-software-factory"), /<h3 title="BPMspaceUG\/bpm-software-factory">/, "voller Name als Tooltip");
+  const h4 = (repo: string) => card(html, repo).match(/<h4[^>]*>([^<]*)<\/h4>/)?.[1];
+  assert.equal(h4("BPMspaceUG/bpm-software-factory"), "BPM/bpm-software-factory");
+  assert.equal(h4("International-Certification-Org/ico-web"), "ICO/ico-web");
+  assert.equal(h4("acme/shop"), "acme/shop");
+  assert.equal(h4("lonely"), "lonely");
+  assert.match(card(html, "BPMspaceUG/bpm-software-factory"), /<h4 title="BPMspaceUG\/bpm-software-factory">/, "voller Name als Tooltip");
+  assert.doesNotMatch(card(html, "acme/shop"), /<h3/, "Kartentitel eine Ebene unter der Reihen-Überschrift (h3)");
 });
 
 test("Seite: Kartenkopf auf einer Zeile, Überlänge mit Ellipse (AK-4)", () => {
-  const h3 = rule(styleOf(page()), ".pr-card h3");
-  assert.match(h3, /white-space:\s*nowrap/);
-  assert.match(h3, /text-overflow:\s*ellipsis/);
-  assert.match(h3, /overflow:\s*hidden/);
-  assert.match(h3, /min-width:\s*0/);
-  assert.doesNotMatch(h3, /overflow-wrap:\s*anywhere/);
+  const h4 = rule(styleOf(page()), ".pr-card h4");
+  assert.match(h4, /white-space:\s*nowrap/);
+  assert.match(h4, /text-overflow:\s*ellipsis/);
+  assert.match(h4, /overflow:\s*hidden/);
+  assert.match(h4, /min-width:\s*0/);
+  assert.doesNotMatch(h4, /overflow-wrap:\s*anywhere/);
   assert.doesNotMatch(rule(styleOf(page()), ".pr-card header"), /flex-wrap:\s*wrap/, "Kopf bricht nicht um");
 });
 
@@ -1293,7 +1295,7 @@ const rowSummary = (cards: Parameters<typeof orgaRows>[0]) =>
   orgaRows(cards).map((r) => [r.key, r.heading, r.cards.map((c) => c.repo)]);
 
 test("orgaRows: feste Reihen ico, mitsm, bpm in dieser Reihenfolge, leere Reihe bleibt erhalten (AK-7, EC-1)", () => {
-  assert.deepEqual(ORGA_ROWS, ["ico", "mitsm", "bpm"]);
+  assert.deepEqual(ORGA_KEYS, ["ico", "mitsm", "bpm"]);
   assert.deepEqual(rowSummary([
     okCard("BPMspaceUG/bpm-software-factory"),
     okCard("International-Certification-Org/ico-web"),
@@ -1317,25 +1319,38 @@ test("orgaRows: Zusatz-Orgas als eigene Reihen nach den dreien, in Erstauftritts
     ["ico", "ICO", []],
     ["mitsm", "MITSM", []],
     ["bpm", "BPM", ["BPMspaceUG/x"]],
-    ["zeta", "zeta", ["zeta/a", "zeta/c"]],
-    ["lonely", "lonely", ["lonely"]],
-    ["acme", "acme", ["acme/b"]],
+    [null, "zeta", ["zeta/a", "zeta/c"]],
+    [null, "lonely", ["lonely"]],
+    [null, "acme", ["acme/b"]],
   ]);
+});
+
+test("orgaRows: unbekannte Orga namens bpm/ico/mitsm (jede Schreibweise) landet nicht in der festen Reihe, sondern in einer eigenen", () => {
+  assert.deepEqual(rowSummary([okCard("bpm/a"), okCard("BPMspaceUG/x"), okCard("ICO/b"), okCard("mitsm"), okCard("bpm/c")]), [
+    ["ico", "ICO", []],
+    ["mitsm", "MITSM", []],
+    ["bpm", "BPM", ["BPMspaceUG/x"]],
+    [null, "bpm", ["bpm/a", "bpm/c"]],
+    [null, "ICO", ["ICO/b"]],
+    [null, "mitsm", ["mitsm"]],
+  ]);
+  const html = renderStatusPage({ jobs: [], board: null, updatedAt: NOW, stale: false, recent: [], prCards: [okCard("bpm/a"), okCard("BPMspaceUG/x")] }, { orga: "bpm" });
+  assert.deepEqual([...html.matchAll(/data-repo="([^"]*)"/g)].map((m) => m[1]), ["BPMspaceUG/x"], "Filter bpm trifft nur die feste Reihe");
 });
 
 test("orgaRows: Karten-Objekte unverändert durchgereicht, Eingabe nicht verändert", () => {
   const cards = [okCard("acme/b"), okCard("BPMspaceUG/x")];
   const rows = orgaRows(cards);
-  assert.equal(rows.find((r) => r.key === "acme")?.cards[0], cards[0]);
+  assert.equal(rows.find((r) => r.heading === "acme")?.cards[0], cards[0]);
   assert.deepEqual(cards.map((c) => c.repo), ["acme/b", "BPMspaceUG/x"]);
 });
 
 const orgaRowHtml = (html: string, key: string) =>
-  html.match(new RegExp(`<section class="orga-row" data-orga="${key}">[\\s\\S]*?</section>`))?.[0] ?? "";
+  html.match(new RegExp(`<section class="orga-row" data-(?:orga|owner)="${key}">[\\s\\S]*?</section>`))?.[0] ?? "";
 
 test("Seite: Karten stehen in Reihen ICO, MITSM, BPM mit eigener Überschrift, Zusatz-Orga danach (AK-7, AK-8)", () => {
   const html = page({ prCards: [okCard("BPMspaceUG/a"), okCard("acme/shop"), okCard("International-Certification-Org/b"), okCard("BPMspaceUG/c")] });
-  const order = [...html.matchAll(/<section class="orga-row" data-orga="([^"]*)">\n<h3 class="orga-heading">([^<]*)<\/h3>/g)].map((m) => [m[1], m[2]]);
+  const order = [...html.matchAll(/<section class="orga-row" data-(?:orga|owner)="([^"]*)">\n<h3 class="orga-heading">([^<]*)<\/h3>/g)].map((m) => [m[1], m[2]]);
   assert.deepEqual(order, [["ico", "ICO"], ["mitsm", "MITSM"], ["bpm", "BPM"], ["acme", "acme"]]);
   const repos = (key: string) => [...orgaRowHtml(html, key).matchAll(/data-repo="([^"]*)"/g)].map((m) => m[1]);
   assert.deepEqual(repos("bpm"), ["BPMspaceUG/a", "BPMspaceUG/c"]);
@@ -1392,7 +1407,7 @@ test("Server: übergibt den Orga-Filter aus ?orga= an render, ungültig oder feh
 
 const filterCards = [okCard("BPMspaceUG/a"), okCard("International-Certification-Org/b"), okCard("acme/shop")];
 const filterView = { jobs: [], board: null, updatedAt: NOW, stale: false, recent: [], prCards: filterCards };
-const orgaKeys = (html: string) => [...html.matchAll(/<section class="orga-row" data-orga="([^"]*)">/g)].map((m) => m[1]);
+const orgaKeys = (html: string) => [...html.matchAll(/<section class="orga-row" data-(?:orga|owner)="([^"]*)">/g)].map((m) => m[1]);
 
 test("Seite: Orga-Filter zeigt nur die gewählte Reihe, ohne Filter alle Reihen (AK-9, AK-10)", () => {
   assert.deepEqual(orgaKeys(renderStatusPage(filterView)), ["ico", "mitsm", "bpm", "acme"]);
@@ -1424,8 +1439,10 @@ test("Seite: Filter-Links Alle/ICO/MITSM/BPM in der Leiste von „Jetzt neu lade
   assert.match(filterBar(html), /<nav class="orga-filter" aria-label="Orga-Filter">/);
   assert.doesNotMatch(filterBar(html), /hidden/, "ohne JavaScript sichtbar");
   assert.deepEqual(filterLinks(html), [
-    ["Alle", "?lang=de", true], ["ICO", "?lang=de&amp;orga=ico", false], ["MITSM", "?lang=de&amp;orga=mitsm", false], ["BPM", "?lang=de&amp;orga=bpm", false],
+    ["Alle", "?", true], ["ICO", "?orga=ico", false], ["MITSM", "?orga=mitsm", false], ["BPM", "?orga=bpm", false],
   ]);
+  assert.deepEqual(filterLinks(renderStatusPage(filterView, { lang: "de" })).map((l) => l[1]),
+    ["?lang=de", "?lang=de&amp;orga=ico", "?lang=de&amp;orga=mitsm", "?lang=de&amp;orga=bpm"], "gewählte Sprache bleibt erhalten");
   assert.equal(filterLinks(renderStatusPage(filterView, { lang: "en" }))[0][0], "All");
   assert.match(filterBar(renderStatusPage(filterView, { lang: "en" })), /aria-label="Organisation filter"/);
 });
@@ -1452,4 +1469,14 @@ test("Seite: Sprachumschalter, Meta-Refresh, Countdown und „Jetzt neu laden“
   const r = runCountdown(noLang); r.button.click?.();
   assert.equal(r.state.goneTo, "?orga=ico");
   assert.ok(noLang.includes(`<a href="?lang=en&amp;orga=ico" lang="en"`));
+  assert.deepEqual(filterLinks(noLang).map((l) => l[1]), ["?", "?orga=ico", "?orga=mitsm", "?orga=bpm"], "Filter-Links ohne lang");
+});
+
+test("Seite: ohne PR-Abschnitt (keine prCards) keine Orga-Filter-Leiste", () => {
+  for (const opts of [{}, { lang: "en" as const }, { orga: "bpm" as const }]) {
+    const html = renderStatusPage({ jobs: [], board: null, updatedAt: NOW, stale: false, recent: [] }, opts);
+    assert.doesNotMatch(html, /class="orga-filter"/);
+    assert.match(html, /<div class="refresh-bar">/, "Countdown-Leiste bleibt");
+  }
+  assert.match(renderStatusPage(filterView), /<nav class="orga-filter"/);
 });

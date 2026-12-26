@@ -557,57 +557,64 @@ export function orgaOf(repo: string): string {
   return i < 0 ? repo : repo.slice(0, i);
 }
 
-/** Kürzel bekannter Organisationen für den Kartenkopf (SF-14). Unbekannte Orgas haben keinen Eintrag. */
-export const ORGA_ABBR: Readonly<Record<string, string>> = Object.freeze({
-  "BPMspaceUG": "BPM",
-  "International-Certification-Org": "ICO",
-});
+/** Schlüssel der festen Orga-Reihen (auch Wert von `?orga=`), wie Lang/LANGS. */
+export type OrgaKey = "ico" | "mitsm" | "bpm";
 
-/** Kürzel einer Orga laut ORGA_ABBR, sonst der unveränderte Name. */
-export function orgaAbbr(orga: string): string {
-  return Object.hasOwn(ORGA_ABBR, orga) ? ORGA_ABBR[orga] : orga;
+/** Eine bekannte Organisation: Reihen-Schlüssel, Kürzel (Kartenkopf und Reihen-Überschrift) und GitHub-Besitzer;
+ *  owner null = Besitzer noch unbekannt, die Reihe bleibt dann leer. */
+export type Orga = { key: OrgaKey; abbr: string; owner: string | null };
+
+/** Die bekannten Organisationen in der Reihenfolge der festen PR-Reihen (SF-14 AK-1, AK-7). Einzige Quelle für Kürzel und Reihen. */
+export const ORGAS: readonly Orga[] = Object.freeze([
+  { key: "ico", abbr: "ICO", owner: "International-Certification-Org" },
+  { key: "mitsm", abbr: "MITSM", owner: null },
+  { key: "bpm", abbr: "BPM", owner: "BPMspaceUG" },
+] as const);
+
+/** Schlüssel der festen Orga-Reihen in Reihenfolge. */
+export const ORGA_KEYS: readonly OrgaKey[] = Object.freeze(ORGAS.map((o) => o.key));
+
+/** Bekannte Organisation zu einem GitHub-Besitzer (exakter Name), sonst undefined. */
+function orgaByOwner(owner: string): Orga | undefined {
+  return ORGAS.find((o) => o.owner !== null && o.owner === owner);
 }
 
 /** Anzeigename im Kartenkopf: `BPM/<repo>`, `ICO/<repo>`; unbekannte Orga oder Repo ohne „/“ unverändert (SF-14 AK-1–AK-3). */
 export function repoLabel(repo: string): string {
-  const orga = orgaOf(repo);
-  return orga === repo ? repo : orgaAbbr(orga) + repo.slice(orga.length);
+  const owner = orgaOf(repo);
+  const orga = owner === repo ? undefined : orgaByOwner(owner);
+  return orga ? orga.abbr + repo.slice(owner.length) : repo;
 }
 
-/** Feste Orga-Reihen der PR-Karten in dieser Reihenfolge (SF-14 AK-7); Überschrift ist der Schlüssel in Großbuchstaben. */
-export const ORGA_ROWS: readonly string[] = Object.freeze(["ico", "mitsm", "bpm"]);
+/** Eine Reihe PR-Karten: key = Schlüssel einer festen Reihe (auch für `?orga=`), null für eine Zusatz-Orga;
+ *  heading = Kürzel bzw. Name der Zusatz-Orga; Karten in `repos`-Reihenfolge. */
+export type OrgaRow = { key: OrgaKey | null; heading: string; cards: RepoPrCard[] };
 
-/** Eine Reihe PR-Karten einer Orga: Schlüssel (auch für `?orga=`), Überschrift und Karten in `repos`-Reihenfolge. */
-export type OrgaRow = { key: string; heading: string; cards: RepoPrCard[] };
-
-/** Reihen-Schlüssel eines Repos: Kürzel kleingeschrieben, für unbekannte Orgas der Orga-Name (SF-14). */
-function orgaRowKey(repo: string): string {
-  const orga = orgaOf(repo);
-  return Object.hasOwn(ORGA_ABBR, orga) ? ORGA_ABBR[orga].toLowerCase() : orga;
-}
-
-/** Gruppiert die Karten in Reihen: zuerst die festen ORGA_ROWS (auch leer, EC-1), dann jede weitere Orga
- *  in der Reihenfolge ihres ersten Auftretens (AK-8, EC-3). */
+/** Gruppiert die Karten in Reihen: zuerst die festen Reihen aus ORGAS (auch leer, EC-1), dann jede weitere Orga
+ *  in der Reihenfolge ihres ersten Auftretens (AK-8, EC-3). Feste Reihen erreicht nur die Besitzer-Zuordnung:
+ *  eine unbekannte Orga, die z. B. „bpm“ heißt, bekommt eine eigene Reihe. */
 export function orgaRows(cards: readonly RepoPrCard[]): OrgaRow[] {
-  const rows = new Map<string, OrgaRow>(ORGA_ROWS.map((key) => [key, { key, heading: key.toUpperCase(), cards: [] }]));
+  const fixed = new Map<OrgaKey, OrgaRow>(ORGAS.map((o) => [o.key, { key: o.key, heading: o.abbr, cards: [] }]));
+  const extra = new Map<string, OrgaRow>();
   for (const c of cards) {
-    const key = orgaRowKey(c.repo);
-    let row = rows.get(key);
-    if (!row) rows.set(key, row = { key, heading: orgaOf(c.repo), cards: [] });
+    const owner = orgaOf(c.repo);
+    const known = owner === c.repo ? undefined : orgaByOwner(owner);
+    let row = known ? fixed.get(known.key) : extra.get(owner);
+    if (!row) extra.set(owner, row = { key: null, heading: owner, cards: [] });
     row.cards.push(c);
   }
-  return [...rows.values()];
+  return [...fixed.values(), ...extra.values()];
 }
 
-/** Orga-Filter aus einem Parameterwert (`?orga=`, SF-14.3): ein Schlüssel aus ORGA_ROWS ohne Rücksicht auf
+/** Orga-Filter aus einem Parameterwert (`?orga=`, SF-14.3): ein Schlüssel aus ORGA_KEYS ohne Rücksicht auf
  *  Groß-/Kleinschreibung, alles andere ergibt null = alle Reihen (AK-11, analog zu parseLang). */
-export function parseOrgaFilter(value: unknown): string | null {
+export function parseOrgaFilter(value: unknown): OrgaKey | null {
   const v = typeof value === "string" ? value.toLowerCase() : "";
-  return ORGA_ROWS.includes(v) ? v : null;
+  return (ORGA_KEYS as readonly string[]).includes(v) ? (v as OrgaKey) : null;
 }
 
 /** Orga-Filter aus der Request-URL (Pfad mit Query). Wirft nie. */
-export function orgaFilterFromUrl(url: string | undefined): string | null {
+export function orgaFilterFromUrl(url: string | undefined): OrgaKey | null {
   try { return parseOrgaFilter(new URL(url ?? "/", "http://x").searchParams.get("orga")); } catch { return null; }
 }
 
@@ -618,7 +625,7 @@ function prCard(lang: Lang, c: RepoPrCard, devLinks: Record<string, string>): st
     ? `<span class="badge-count" aria-label="${count}" title="${count}">${c.prs.length}</span>` : "";
   const dev = Object.hasOwn(devLinks, c.repo) && isHttpUrl(devLinks[c.repo])
     ? `<a class="dev-link" href="${escapeHtml(devLinks[c.repo])}"${NEW_TAB}>${escapeHtml(t(lang, "dev.open"))}</a>` : "";
-  const head = `<header><h3 title="${escapeHtml(c.repo)}">${escapeHtml(repoLabel(c.repo))}</h3>${dev}${open}</header>`;
+  const head = `<header><h4 title="${escapeHtml(c.repo)}">${escapeHtml(repoLabel(c.repo))}</h4>${dev}${open}</header>`;
   let body: string;
   if (c.status === "pending") body = `<p class="empty">${escapeHtml(t(lang, "prs.pending"))}</p>`;
   else if (c.status === "error") {
@@ -632,13 +639,14 @@ function prCard(lang: Lang, c: RepoPrCard, devLinks: Record<string, string>): st
   return `<article class="pr-card ${c.status}" data-repo="${escapeHtml(c.repo)}">${head}\n${body}\n</article>`;
 }
 
-function prSection(lang: Lang, cards: RepoPrCard[] | undefined, devLinks: Record<string, string>, orga: string | null): string {
+function prSection(lang: Lang, cards: RepoPrCard[] | undefined, devLinks: Record<string, string>, orga: OrgaKey | null): string {
   if (!cards) return "";
   const rows = orgaRows(cards).filter((r) => !orga || r.key === orga).map((r) => {
     const body = r.cards.length
       ? `<div class="pr-cards">\n${r.cards.map((c) => prCard(lang, c, devLinks)).join("\n")}\n</div>`
       : `<p class="empty">${escapeHtml(t(lang, "orga.empty"))}</p>`;
-    return `<section class="orga-row" data-orga="${escapeHtml(r.key)}">\n<h3 class="orga-heading">${escapeHtml(r.heading)}</h3>\n${body}\n</section>`;
+    const attr = r.key ? `data-orga="${r.key}"` : `data-owner="${escapeHtml(r.heading)}"`;
+    return `<section class="orga-row" ${attr}>\n<h3 class="orga-heading">${escapeHtml(r.heading)}</h3>\n${body}\n</section>`;
   });
   return section(t(lang, "prs.title"), rows.join("\n"));
 }
@@ -646,23 +654,24 @@ function prSection(lang: Lang, cards: RepoPrCard[] | undefined, devLinks: Record
 /** Logo von bpmspace.com, wie im Taildash-Vertrag (bpm-taildash src/Layout.php). */
 export const BPMSPACE_LOGO = "https://www.bpmspace.com/assets/img/bpmspace_weblogo.png";
 
-/** Query der Seite mit Sprache und Orga-Filter (SF-14.3), z. B. `?lang=en&orga=bpm`; ohne beides leer. Nicht escaped. */
-function pageQuery(lang: Lang | undefined, orga: string | null): string {
+/** Relative URL dieser Seite mit explizit gewählter Sprache und Orga-Filter (SF-14.3), z. B. `?lang=en&orga=bpm`;
+ *  ohne beides leer (= dieselbe URL). Einziger Baustein für Links und Neuladen-Ziele. Nicht escaped. */
+function pageUrl(lang: Lang | undefined, orga: OrgaKey | null): string {
   const q = [lang && `lang=${lang}`, orga && `orga=${orga}`].filter(Boolean).join("&");
   return q ? `?${q}` : "";
 }
 
 /** EN/DE-Umschalter wie Lang::switcher() in bpm-taildash: Links auf dieselbe Seite mit `?lang=`, aktive Sprache markiert;
  *  ein gewählter Orga-Filter bleibt erhalten. */
-function langSwitcher(lang: Lang, orga: string | null): string {
+function langSwitcher(lang: Lang, orga: OrgaKey | null): string {
   const names: Record<Lang, string> = { en: "English", de: "Deutsch" };
   const links = LANGS.map((l) =>
-    `<a href="${escapeHtml(pageQuery(l, orga))}" lang="${l}" hreflang="${l}" title="${names[l]}"${l === lang ? ` aria-current="true"` : ""}>${l.toUpperCase()}</a>`);
+    `<a href="${escapeHtml(pageUrl(l, orga))}" lang="${l}" hreflang="${l}" title="${names[l]}"${l === lang ? ` aria-current="true"` : ""}>${l.toUpperCase()}</a>`);
   return `<div class="langs" role="group" aria-label="${escapeHtml(t(lang, "lang.group"))}">${links.join("")}</div>`;
 }
 
 /** Header nach Layout::header() aus bpm-taildash, ohne Navigation und Viewer-Anzeige. */
-function siteHeader(lang: Lang, orga: string | null): string {
+function siteHeader(lang: Lang, orga: OrgaKey | null): string {
   return `<header class="site-header">`
     + `<a href="?lang=${lang}"><img src="${BPMSPACE_LOGO}" alt="BPMspace"></a>`
     + `<h1>${escapeHtml(t(lang, "header.title"))}</h1>`
@@ -699,28 +708,30 @@ function siteFooter(lang: Lang, build: BuildInfo | undefined): string {
     + `</footer>`;
 }
 
-/** Orga-Filter (SF-14.3) in der Leiste von „Jetzt neu laden“: echte Links „Alle“ und je fester Orga-Reihe, mit der
- *  angezeigten Sprache; der aktive trägt aria-current. Ohne JavaScript sichtbar, gefiltert wird serverseitig. */
-function orgaFilter(lang: Lang, orga: string | null): string {
-  const link = (key: string | null, label: string) =>
-    `<a href="${escapeHtml(pageQuery(lang, key))}"${key === orga ? ` aria-current="true"` : ""}>${escapeHtml(label)}</a>`;
-  const links = [link(null, t(lang, "orga.all")), ...ORGA_ROWS.map((k) => link(k, k.toUpperCase()))];
+/** Orga-Filter (SF-14.3) in der Leiste von „Jetzt neu laden“: echte Links „Alle“ und je fester Orga-Reihe; `lang`
+ *  nur bei explizit gewählter Sprache (wie Countdown und Meta-Refresh), „Alle“ ohne alles ist `?`. Der aktive trägt
+ *  aria-current. Ohne JavaScript sichtbar, gefiltert wird serverseitig. */
+function orgaFilter(lang: Lang, chosen: Lang | undefined, orga: OrgaKey | null): string {
+  const link = (key: OrgaKey | null, label: string) =>
+    `<a href="${escapeHtml(pageUrl(chosen, key) || "?")}"${key === orga ? ` aria-current="true"` : ""}>${escapeHtml(label)}</a>`;
+  const links = [link(null, t(lang, "orga.all")), ...ORGAS.map((o) => link(o.key, o.abbr))];
   return `<nav class="orga-filter" aria-label="${escapeHtml(t(lang, "orga.filter"))}">${links.join("")}</nav>\n`;
 }
 
 /** Sichtbarer Countdown bis zum Neuladen (#31), direkt unter dem Header (SF-11). Ohne JavaScript bleibt er verborgen, dann steht in derselben Leiste ein <noscript>-Hinweis
  *  und der Meta-Refresh in <noscript> lädt neu; mit JavaScript ist der Meta-Refresh wirkungslos, also lädt nur das Skript neu (kein doppeltes Neuladen).
  *  Ziel wie beim Meta-Refresh: mit gewählter Sprache und/oder Orga-Filter `?lang=…&orga=…`, sonst dieselbe URL. Die Seite hat keine CSP, Inline-Skript läuft.
- *  Daneben der Button „Jetzt neu laden“ (SF-11.2): lädt sofort zum selben Ziel neu; ohne JavaScript bleibt er wie der Countdown verborgen. */
-function refreshCountdown(lang: Lang, chosen: Lang | undefined, orga: string | null): string {
-  const target = pageQuery(chosen, orga);
+ *  Daneben der Button „Jetzt neu laden“ (SF-11.2): lädt sofort zum selben Ziel neu; ohne JavaScript bleibt er wie der Countdown verborgen.
+ *  filterBar: Orga-Filter-Leiste anzeigen, nur wenn es einen PR-Abschnitt gibt. */
+function refreshCountdown(lang: Lang, chosen: Lang | undefined, orga: OrgaKey | null, filterBar: boolean): string {
+  const target = pageUrl(chosen, orga);
   const url = target ? ` data-url="${escapeHtml(target)}"` : "";
   return `<div class="refresh-bar">\n`
     + `<p id="refresh-countdown" class="meta" hidden data-seconds="${STATUS_REFRESH_SECONDS}" data-text="${escapeHtml(t(lang, "refresh.countdown"))}"${url}>`
     + `${escapeHtml(t(lang, "refresh.countdown", { seconds: STATUS_REFRESH_SECONDS }))}</p>\n`
     + `<button type="button" id="refresh-now" class="refresh-now" hidden>${escapeHtml(t(lang, "refresh.now"))}</button>\n`
     + `<noscript><p class="meta">${escapeHtml(t(lang, "refresh.noscript", { seconds: STATUS_REFRESH_SECONDS }))}</p></noscript>\n`
-    + orgaFilter(lang, orga)
+    + (filterBar ? orgaFilter(lang, chosen, orga) : "")
     + `</div>\n`
     + `<script id="refresh-countdown-script">(function () {
   var el = document.getElementById("refresh-countdown");
@@ -744,7 +755,7 @@ function refreshCountdown(lang: Lang, chosen: Lang | undefined, orga: string | n
 /** Optionen der Seite. lang: ohne Angabe DE, der Meta-Refresh lädt dann einfach dieselbe URL neu.
  *  build: aus readBuildInfo, ohne Angabe zeigt der Footer überall „unbekannt“.
  *  orga: Orga-Filter aus parseOrgaFilter (SF-14.3), zeigt nur diese PR-Reihe; null/ohne Angabe = alle Reihen. */
-export type PageOptions = { lang?: Lang; build?: BuildInfo; orga?: string | null };
+export type PageOptions = { lang?: Lang; build?: BuildInfo; orga?: OrgaKey | null };
 
 export function renderStatusPage(view: StatusView, opts: PageOptions = {}): string {
   const lang = opts.lang ?? DEFAULT_LANG;
@@ -752,7 +763,7 @@ export function renderStatusPage(view: StatusView, opts: PageOptions = {}): stri
   const notice = view.stale ? `<p class="stale">${escapeHtml(t(lang, "stale.notice"))}</p>` : "";
   const board = view.board ? `<p><a href="${escapeHtml(view.board)}"${NEW_TAB}>${escapeHtml(t(lang, "board.link"))}</a></p>` : "";
   const orga = opts.orga ?? null;
-  const target = pageQuery(opts.lang, orga);
+  const target = pageUrl(opts.lang, orga);
   const refresh = target ? `${STATUS_REFRESH_SECONDS}; url=${escapeHtml(target)}` : String(STATUS_REFRESH_SECONDS);
   return `<!doctype html>
 <html lang="${lang}">
@@ -812,7 +823,7 @@ th, td { text-align: left; padding: .3rem .8rem; border-bottom: 1px solid var(--
 .pr-card { border: 1px solid var(--line); border-radius: 12px; padding: 1.15rem 1.2rem 1.3rem; background: var(--surface); min-width: 0; }
 .pr-card.error { border-color: var(--warn); background: var(--warn-bg); }
 .pr-card header { display: flex; align-items: center; gap: .5rem; }
-.pr-card h3 { margin: 0; font-family: 'Big Shoulders Display', system-ui, sans-serif; font-size: 1.35rem; font-weight: 700; letter-spacing: .01em; line-height: 1.15; flex: 1 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pr-card h4 { margin: 0; font-family: 'Big Shoulders Display', system-ui, sans-serif; font-size: 1.35rem; font-weight: 700; letter-spacing: .01em; line-height: 1.15; flex: 1 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .pr-card .badge-count { font-family: 'IBM Plex Mono', system-ui, sans-serif; display: inline-block; flex-shrink: 0; min-width: 1.6rem; padding: .2rem .5rem; box-sizing: border-box; border-radius: 999px; background: var(--accent); color: var(--bg); font-size: .85rem; font-weight: 600; line-height: 1.2; text-align: center; white-space: nowrap; }
 .pr-card ul { list-style: none; margin: .5rem 0 0; padding: 0; }
 .pr-card li { font-family: 'IBM Plex Mono', system-ui, sans-serif; padding: .3rem 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
@@ -835,7 +846,7 @@ th, td { text-align: left; padding: .3rem .8rem; border-bottom: 1px solid var(--
 </head>
 <body>
 ${siteHeader(lang, orga)}
-${refreshCountdown(lang, opts.lang, orga)}
+${refreshCountdown(lang, opts.lang, orga, view.prCards !== undefined)}
 ${board}
 ${notice}
 ${prSection(lang, view.prCards, view.devLinks ?? {}, orga)}
@@ -937,7 +948,7 @@ export type Log = (event: string, data?: Record<string, unknown>) => void;
  *  Orga-Filter aus `?orga=` (null = alle Reihen).
  *  RUNNER_JSON_PATH liefert den Runner-Zustand als JSON (ohne runner: not-configured), alle anderen Pfade die Seite.
  *  Blockiert nicht und wirft nicht: Fehler (z. B. Port belegt) werden geloggt, der Runner arbeitet weiter. */
-export function startStatusServer(opts: { port: number; render: (lang: Lang, orga: string | null) => Promise<string>; log: Log; runner?: () => Promise<RunnerStatus> }): Server {
+export function startStatusServer(opts: { port: number; render: (lang: Lang, orga: OrgaKey | null) => Promise<string>; log: Log; runner?: () => Promise<RunnerStatus> }): Server {
   const server = createServer((req, res) => {
     if (req.method !== "GET" && req.method !== "HEAD") { res.writeHead(405).end(); return; }
     if ((req.url ?? "/").split("?")[0] === RUNNER_JSON_PATH) {

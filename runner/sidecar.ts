@@ -1,4 +1,4 @@
-// Software Factory – Tailscale-Sidecar für die Statusseite (SF-1.3)
+// Software Factory – Tailscale-Sidecar für die Statusseite (SF-1.3), verallgemeinert auf beliebige Nodes (#73)
 // Ein eigener Tailscale-Node mit Hostname `statusHost` macht den nur an 127.0.0.1 gebundenen Statusserver
 // im Tailnet unter http://<statusHost>.<tailnet>.ts.net/ erreichbar. Kein Funnel, kein Docker-Socket.
 
@@ -17,28 +17,61 @@ export const SIDECAR_NAME = "sf-status-ts";
 export const SIDECAR_IMAGE = "tailscale/tailscale:stable";
 const SERVE_IN_CONTAINER = "/config/serve.json";
 
+/** Ein Tailscale-Userspace-Node: eigener Container, eigener Hostname im Tailnet, eigener persistenter State.
+ *  Die Statusseite ist ein solcher Node (`sf-status-ts`); weitere (z. B. eine Vorschau) nutzen denselben Weg. */
+export type TailscaleNode = {
+  name: string; // Docker-Containername
+  host: string; // Hostname im Tailnet, muss dort eindeutig sein
+  stateVolume: string; // Docker-Volume für /var/lib/tailscale (Node-Identität über Neustarts)
+  serveFile: string; // Pfad der Serve-Konfiguration am Host, read-only eingebunden
+  labels?: Record<string, string>; // optionale Docker-Labels, z. B. zum Wiederfinden beim Aufräumen
+};
+
 /** Argumente für `docker run`. Netzwerk und Ports:
- *  - `--network host`, damit der Sidecar 127.0.0.1:<statusPort> erreicht (aus einem Bridge-Container ginge das nicht).
+ *  - `--network host`, damit der Node 127.0.0.1:<port> erreicht (aus einem Bridge-Container ginge das nicht).
  *  - `TS_USERSPACE=true`: tailscaled nutzt netstack statt /dev/net/tun. Kein Interface, keine Routen, kein DNS-Eingriff
  *    am Host, der Host-`tailscaled` bleibt unberührt. Port 80 existiert nur im Tailnet (netstack), nicht am Host.
  *  - `--port=0`: zufälliger UDP-Port für WireGuard statt 41641, den der Host-`tailscaled` nutzt.
  *  - LocalAPI-Socket bleibt im Dateisystem des Containers (Standardpfad), Health/Metrics-Listener sind aus.
  *  - `TS_AUTHKEY` nur als Name: docker übernimmt den Wert aus der Umgebung des Runners (secrets.env), nie in argv.
  *  - `TS_AUTH_ONCE=true`: Der Key wird nur für den ersten Join gebraucht, danach reicht der State im Volume.
- *  Kein Docker-Socket, keine Labels (erscheint so nicht in der Jobliste). */
-export function sidecarRunArgs(o: { host: string; serveFile: string }): string[] {
+ *  Kein Docker-Socket. Labels nur, wenn übergeben. */
+export function tailscaleNodeRunArgs(node: TailscaleNode): string[] {
   const env = [
-    "TS_AUTHKEY", `TS_HOSTNAME=${o.host}`, "TS_USERSPACE=true", "TS_STATE_DIR=/var/lib/tailscale", "TS_AUTH_ONCE=true",
+    "TS_AUTHKEY", `TS_HOSTNAME=${node.host}`, "TS_USERSPACE=true", "TS_STATE_DIR=/var/lib/tailscale", "TS_AUTH_ONCE=true",
     `TS_SERVE_CONFIG=${SERVE_IN_CONTAINER}`, "TS_TAILSCALED_EXTRA_ARGS=--port=0", "TS_ACCEPT_DNS=false",
     "TS_ENABLE_HEALTH_CHECK=false", "TS_ENABLE_METRICS=false",
   ];
+  const labels = Object.entries(node.labels ?? {}).flatMap(([k, v]) => ["--label", `${k}=${v}`]);
   return [
-    "run", "-d", "--name", SIDECAR_NAME, "--network", "host", "--restart", "unless-stopped",
+    "run", "-d", "--name", node.name, "--network", "host", "--restart", "unless-stopped",
+    ...labels,
     ...env.flatMap((e) => ["-e", e]),
-    "-v", `${o.serveFile}:${SERVE_IN_CONTAINER}:ro`, "-v", `${SIDECAR_NAME}-state:/var/lib/tailscale`,
+    "-v", `${node.serveFile}:${SERVE_IN_CONTAINER}:ro`, "-v", `${node.stateVolume}:/var/lib/tailscale`,
     SIDECAR_IMAGE,
   ];
 }
+
+type NodeDeps = { docker: (args: string[]) => Promise<string>; writeFile: (path: string, content: string) => void };
+
+/** Setzt einen Node (neu) auf: Serve-Datei schreiben (Port 80 im Tailnet → 127.0.0.1:<port>), alten Container
+ *  gleichen Namens entfernen, neu starten. Der State im Volume bleibt, der Node behält seine Identität. Wirft bei Fehlern von `docker run`. */
+export async function startTailscaleNode(deps: NodeDeps, node: TailscaleNode & { port: number }): Promise<void> {
+  deps.writeFile(node.serveFile, JSON.stringify(serveConfig(node.port), null, 2) + "\n");
+  await deps.docker(["rm", "-f", node.name]).catch(() => {});
+  await deps.docker(tailscaleNodeRunArgs(node));
+}
+
+/** Entfernt den Container eines Nodes. State-Volume und Abmeldung aus dem Tailnet sind Sache des Aufrufers. */
+export async function removeTailscaleNode(deps: Pick<NodeDeps, "docker">, node: Pick<TailscaleNode, "name">): Promise<void> {
+  await deps.docker(["rm", "-f", node.name]);
+}
+
+/** Der Node der Statusseite: fester Name und State-Volume, kein Label (erscheint so nicht in der Jobliste). */
+export const statusNode = (o: { host: string; serveFile: string }): TailscaleNode =>
+  ({ name: SIDECAR_NAME, host: o.host, stateVolume: `${SIDECAR_NAME}-state`, serveFile: o.serveFile });
+
+export const sidecarRunArgs = (o: { host: string; serveFile: string }) => tailscaleNodeRunArgs(statusNode(o));
 
 type SidecarConfig = { statusHost?: string; statusPort?: number };
 
@@ -62,9 +95,7 @@ export function createSidecar(deps: {
     const wanted = `${host}:${port}`;
     const running = (await deps.docker(["ps", "--filter", `name=^${SIDECAR_NAME}$`, "--format", "{{.Names}}"])).trim();
     if (running && appliedFor === wanted) return;
-    deps.writeFile(deps.serveFile, JSON.stringify(serveConfig(port), null, 2) + "\n");
-    await deps.docker(["rm", "-f", SIDECAR_NAME]).catch(() => {});
-    await deps.docker(sidecarRunArgs({ host, serveFile: deps.serveFile }));
+    await startTailscaleNode(deps, { ...statusNode({ host, serveFile: deps.serveFile }), port });
     appliedFor = wanted;
     deps.log("status:tailscale-started", { host, port });
   }

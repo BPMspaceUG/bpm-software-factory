@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { createSidecar, DEFAULT_STATUS_HOST, serveConfig, sidecarRunArgs, statusHost } from "./sidecar.ts";
+import { createSidecar, DEFAULT_STATUS_HOST, removeTailscaleNode, serveConfig, sidecarRunArgs, startTailscaleNode, statusHost, tailscaleNodeRunArgs } from "./sidecar.ts";
 
 test("Serve-Konfiguration: Port 80 im Tailnet geht an den lokalen Statusserver, kein Funnel", () => {
   assert.deepEqual(serveConfig(3900), { TCP: { "80": { TCPForward: "127.0.0.1:3900" } } });
@@ -125,4 +125,58 @@ test("Dauerhafter Fehler: einmal pro Meldung geloggt, nie geworfen; Erholung wir
     ["status:tailscale-started", undefined],
     ["status:tailscale-recovered", undefined],
   ]);
+});
+
+// Verallgemeinerter Tailscale-Node (#73): ein zweiter, frei benannter Node, z. B. für eine Vorschau
+const previewNode = {
+  name: "sf-preview-acme-shop-12", host: "acme-shop-12-preview", stateVolume: "sf-preview-acme-shop-12-ts-state",
+  serveFile: "/var/lib/software-factory/previews/acme-shop-12/serve.json",
+  labels: { "software-factory.preview": "acme/shop#12", "software-factory.kind": "preview" },
+};
+
+test("Zweiter Node: eigener Name, Hostname, State-Volume und Labels; Auth-Key nur per Namen", () => {
+  const args = tailscaleNodeRunArgs(previewNode);
+  const envs = args.flatMap((a, i) => (args[i - 1] === "-e" ? [a] : []));
+  const mounts = args.flatMap((a, i) => (args[i - 1] === "-v" ? [a] : []));
+  const labels = args.flatMap((a, i) => (args[i - 1] === "--label" ? [a] : []));
+  assert.equal(args[args.indexOf("--name") + 1], "sf-preview-acme-shop-12");
+  assert.ok(envs.includes("TS_HOSTNAME=acme-shop-12-preview"));
+  assert.ok(envs.includes("TS_AUTHKEY"));
+  assert.equal(args.some((a) => a.startsWith("TS_AUTHKEY=")), false);
+  assert.deepEqual(mounts.sort(), [
+    "/var/lib/software-factory/previews/acme-shop-12/serve.json:/config/serve.json:ro",
+    "sf-preview-acme-shop-12-ts-state:/var/lib/tailscale",
+  ]);
+  assert.deepEqual(labels.sort(), ["software-factory.kind=preview", "software-factory.preview=acme/shop#12"]);
+  assert.equal(args.join(" ").includes("sf-status-ts"), false);
+  assert.equal(args.at(-1), "tailscale/tailscale:stable");
+});
+
+test("Statusseiten-Argumente sind genau die eines Nodes mit festen Statusseiten-Werten", () => {
+  assert.deepEqual(
+    sidecarRunArgs({ host: "factory-2", serveFile: "/s.json" }),
+    tailscaleNodeRunArgs({ name: "sf-status-ts", host: "factory-2", stateVolume: "sf-status-ts-state", serveFile: "/s.json" }),
+  );
+});
+
+test("Node starten: Serve-Datei für Port 80 → lokaler Port, alter Container weg, dann docker run; entfernen per rm -f", async () => {
+  const calls: string[][] = [];
+  const files = new Map<string, string>();
+  const docker = async (args: string[]) => { calls.push(args); return ""; };
+  await startTailscaleNode({ docker, writeFile: (p, c) => { files.set(p, c); } }, { ...previewNode, port: 4001 });
+  assert.deepEqual(JSON.parse(files.get(previewNode.serveFile)!), { TCP: { "80": { TCPForward: "127.0.0.1:4001" } } });
+  assert.deepEqual(calls[0], ["rm", "-f", "sf-preview-acme-shop-12"]);
+  assert.deepEqual(calls[1], tailscaleNodeRunArgs(previewNode));
+  assert.equal(calls.length, 2);
+
+  calls.length = 0;
+  await removeTailscaleNode({ docker }, previewNode);
+  assert.deepEqual(calls, [["rm", "-f", "sf-preview-acme-shop-12"]]);
+});
+
+test("Node starten: ein fehlschlagendes rm (kein alter Container) hält den Start nicht auf", async () => {
+  const calls: string[][] = [];
+  const docker = async (args: string[]) => { calls.push(args); if (args[0] === "rm") throw new Error("No such container"); return ""; };
+  await startTailscaleNode({ docker, writeFile: () => {} }, { ...previewNode, port: 4002 });
+  assert.equal(calls.filter((c) => c[0] === "run").length, 1);
 });

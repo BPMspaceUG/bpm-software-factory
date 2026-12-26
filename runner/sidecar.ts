@@ -67,6 +67,18 @@ export async function removeTailscaleNode(deps: Pick<NodeDeps, "docker">, node: 
   await deps.docker(["rm", "-f", node.name]);
 }
 
+/** Meldet einen Node aus dem Tailnet ab (`tailscale logout`), dann Container und State-Volume weg (#75). So bleibt kein
+ *  Offline-Gerät im Tailnet stehen und der Hostname ist beim nächsten Start ohne Suffix (`-1`) wieder frei.
+ *  Schlägt das Abmelden fehl (Container gestoppt, kein Netz), wird trotzdem aufgeräumt und `onLogoutError` gerufen.
+ *  Fehler beim Löschen (gibt es schon nicht mehr) werden ignoriert. Verweigert die Statusseiten-Sidecar. */
+export async function retireTailscaleNode(deps: Pick<NodeDeps, "docker"> & { onLogoutError?: (e: unknown) => void },
+  node: Pick<TailscaleNode, "name" | "stateVolume">): Promise<void> {
+  if (node.name === SIDECAR_NAME) throw new Error(`${SIDECAR_NAME} wird nicht abgemeldet`);
+  await deps.docker(["exec", node.name, "tailscale", "logout"]).catch((e) => deps.onLogoutError?.(e));
+  await deps.docker(["rm", "-f", node.name]).catch(() => {});
+  await deps.docker(["volume", "rm", node.stateVolume]).catch(() => {});
+}
+
 /** Der Node der Statusseite: fester Name und State-Volume, kein Label (erscheint so nicht in der Jobliste). */
 export const statusNode = (o: { host: string; serveFile: string }): TailscaleNode =>
   ({ name: SIDECAR_NAME, host: o.host, stateVolume: `${SIDECAR_NAME}-state`, serveFile: o.serveFile });

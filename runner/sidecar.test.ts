@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { createSidecar, DEFAULT_STATUS_HOST, removeTailscaleNode, serveConfig, sidecarRunArgs, startTailscaleNode, statusHost, tailscaleNodeRunArgs } from "./sidecar.ts";
+import { createSidecar, DEFAULT_STATUS_HOST, removeTailscaleNode, retireTailscaleNode, serveConfig, sidecarRunArgs, startTailscaleNode, statusHost, tailscaleNodeRunArgs } from "./sidecar.ts";
 
 test("Serve-Konfiguration: Port 80 im Tailnet geht an den lokalen Statusserver, kein Funnel", () => {
   assert.deepEqual(serveConfig(3900), { TCP: { "80": { TCPForward: "127.0.0.1:3900" } } });
@@ -179,4 +179,21 @@ test("Node starten: ein fehlschlagendes rm (kein alter Container) hält den Star
   const docker = async (args: string[]) => { calls.push(args); if (args[0] === "rm") throw new Error("No such container"); return ""; };
   await startTailscaleNode({ docker, writeFile: () => {} }, { ...previewNode, port: 4002 });
   assert.equal(calls.filter((c) => c[0] === "run").length, 1);
+});
+
+test("Node abmelden (#75): logout, dann Container, dann State-Volume; Statusseiten-Sidecar wird verweigert", async () => {
+  const calls: string[][] = [];
+  const errors: unknown[] = [];
+  const docker = async (args: string[]) => { calls.push(args); if (args[0] === "exec") throw new Error("not running"); return ""; };
+  await retireTailscaleNode({ docker, onLogoutError: (e) => errors.push(e) }, previewNode);
+  assert.deepEqual(calls, [
+    ["exec", "sf-preview-acme-shop-12", "tailscale", "logout"],
+    ["rm", "-f", "sf-preview-acme-shop-12"],
+    ["volume", "rm", "sf-preview-acme-shop-12-ts-state"],
+  ]);
+  assert.equal(errors.length, 1);
+
+  calls.length = 0;
+  await assert.rejects(retireTailscaleNode({ docker }, { name: "sf-status-ts", stateVolume: "sf-status-ts-state" }));
+  assert.deepEqual(calls, []);
 });

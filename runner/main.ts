@@ -13,7 +13,7 @@ import { fileURLToPath } from "node:url";
 import {
   boardUrl, createJobSource, createOwnerType, createPrSource, createRunnerSource, fetchOrgRunner, RUNNER_FETCH_TIMEOUT_MS, fetchOpenPrs, inspectFactoryContainers, PR_FETCH_TIMEOUT_MS, METRICS_TAIL_BYTES, readBuildInfo, readDevLinks, readTail, recentRuns, renderStatusPage, type SelfHostedRunnerConfig, startStatusServer, STATUS_DOCKER_TIMEOUT_MS, statusPort,
 } from "./status.ts";
-import { createSidecar, removeTailscaleNode, startTailscaleNode, type TailscaleNode } from "./sidecar.ts";
+import { createSidecar, retireTailscaleNode, SIDECAR_NAME, startTailscaleNode, type TailscaleNode } from "./sidecar.ts";
 
 export type Config = {
   repos: string[];
@@ -673,8 +673,8 @@ export const previewTailnet = (cfg: Config, env: Record<string, string | undefin
   env.TS_AUTHKEY ? tailnetSuffix(cfg.tailnetHost) : null;
 
 /** Tailscale-Node einer Vorschau. Labels `sf.preview-ts`, `sf.repo`, `sf.issue` (bewusst ohne `software-factory` und
- *  `sf.preview`, damit Jobliste, Statusseite und Vorschau-Liste ihn nicht mitzählen). Eigenes State-Volume pro Vorschau:
- *  Es bleibt beim Entfernen des Containers, so behält ein neuer Stand denselben Node und Namen (Abmelden: #75). */
+ *  `sf.preview`, damit Jobliste, Statusseite und Vorschau-Liste ihn nicht mitzählen). Eigenes State-Volume pro Vorschau;
+ *  beim Entfernen wird der Node abgemeldet und das Volume gelöscht, der Name ist danach wieder frei (#75). */
 export function previewNode(cfg: Config, repo: string, issue: number): TailscaleNode {
   const name = `sf-preview-ts-${repo.replace(/[^a-zA-Z0-9]+/g, "-").toLowerCase()}-${issue}`;
   const host = previewTailnetName(repo, issue);
@@ -684,13 +684,35 @@ export function previewNode(cfg: Config, repo: string, issue: number): Tailscale
   };
 }
 
+/** Meldet einen Vorschau-Node ab, löscht Container, State-Volume und Serve-Datei (#75). Abmeldefehler werden nur geloggt. */
+async function retirePreviewNode(node: TailscaleNode) {
+  await retireTailscaleNode({
+    docker: (a) => docker(a),
+    onLogoutError: (e) => log("preview:tailnet-logout-failed", { node: node.name, error: String(e) }),
+  }, node).catch((e) => log("preview:tailnet-error", { node: node.name, error: String(e) }));
+  rmSync(node.serveFile, { force: true });
+}
+
+/** Vorschau-Nodes ohne zugehörige Vorschau (gleiches Repo und Issue mit `sf.preview=1`), z. B. nach Runner-Absturz oder
+ *  wenn das Repo nicht mehr konfiguriert ist. Die Statusseiten-Sidecar ist nie dabei, auch nicht bei falschem Label. */
+export function orphanPreviewNodes(nodes: { name: string; repo: string; issue: number }[], previews: Pick<Preview, "repo" | "issue">[]) {
+  const live = new Set(previews.map((p) => `${p.repo}#${p.issue}`));
+  return nodes.filter((n) => n.name !== SIDECAR_NAME && n.name.startsWith("sf-preview-ts-") && !live.has(`${n.repo}#${n.issue}`));
+}
+
+async function listPreviewNodes() {
+  const out = await docker(["ps", "-a", "--filter", "label=sf.preview-ts=1", "--format", '{{.Names}}\t{{.Label "sf.repo"}}\t{{.Label "sf.issue"}}']);
+  return out.split("\n").filter(Boolean).map((line) => {
+    const [name, repo, issue] = line.split("\t");
+    return { name, repo, issue: Number(issue) };
+  });
+}
+
 /** Entfernt Container, Tailscale-Node und Quellordner einer Vorschau und loggt den Grund. */
 async function removePreview(cfg: Config, p: Preview, event: "preview:stopped" | "preview:failed", reason: string) {
   await docker(["rm", "-f", p.name]).catch(() => {});
   // Node immer mit entfernen, auch wenn der Tailnet-Modus inzwischen aus ist (sonst bliebe er verwaist stehen)
-  const node = previewNode(cfg, p.repo, p.issue);
-  await removeTailscaleNode({ docker: (a) => docker(a) }, node).catch(() => {});
-  rmSync(node.serveFile, { force: true });
+  await retirePreviewNode(previewNode(cfg, p.repo, p.issue));
   rmSync(previewDir(cfg, p.name), { recursive: true, force: true });
   log(event, { repo: p.repo, issue: p.issue, sha: p.sha, reason });
 }
@@ -804,10 +826,19 @@ async function syncPreviews(cfg: Config, repo: string, issues: Issue[]) {
 async function cleanupOrphanPreviews(cfg: Config) {
   // Absturz-Zähler entfernter Repos vergessen
   for (const key of previewCrashes.keys()) if (!cfg.repos.includes(crashKeyParts(key)[0])) previewCrashes.delete(key);
-  if (!cfg.preview) return;
-  const orphans = orphanPreviews(await listPreviews(), cfg.repos);
-  for (const p of orphans) await removePreview(cfg, p, "preview:stopped", "Repo nicht mehr konfiguriert");
-  if (orphans.length) await writeCaddy(cfg, await listPreviews());
+  if (cfg.preview) {
+    const orphans = orphanPreviews(await listPreviews(), cfg.repos);
+    for (const p of orphans) await removePreview(cfg, p, "preview:stopped", "Repo nicht mehr konfiguriert");
+    if (orphans.length) await writeCaddy(cfg, await listPreviews());
+  }
+  // Verwaiste Vorschau-Nodes (#75), auch wenn `preview` inzwischen aus der Config entfernt wurde
+  const previews = await listPreviews();
+  for (const n of orphanPreviewNodes(await listPreviewNodes(), previews)) {
+    // Name aus dem Container (nicht neu berechnet), Volume und Serve-Datei folgen der Konvention aus previewNode
+    await retirePreviewNode({ ...previewNode(cfg, n.repo, n.issue), name: n.name, stateVolume: `${n.name}-state`,
+      serveFile: join(cfg.dataDir, "preview-ts", `${n.name}.json`) });
+    log("preview:tailnet-orphan-removed", { node: n.name, repo: n.repo, issue: n.issue });
+  }
 }
 
 // ---------- Verbesserungs-Lauf ----------

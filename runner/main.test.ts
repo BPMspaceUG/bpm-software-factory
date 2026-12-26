@@ -318,6 +318,8 @@ let headSha = "abc1234";
 let openIssues: any[] = [];
 /** Optionale Antworten einzelner Tests auf simulierte Aufrufe (undefined = Standardantwort oben). */
 let respond: ((cmd: string[]) => string | undefined) | null = null;
+/** Optional: simulierte Aufrufe, die mit Exit-Code 1 scheitern. */
+let failing: ((cmd: string[]) => boolean) | null = null;
 (globalThis as any).Bun = {
   spawn(cmd: string[], opts: any) {
     const call: Call = { cmd, stdin: "" };
@@ -330,9 +332,10 @@ let respond: ((cmd: string[]) => string | undefined) | null = null;
     if (cmd[0] === "gh" && cmd[1] === "pr" && cmd[2] === "list") out = "[]";
     const custom = respond?.(cmd);
     if (custom !== undefined) out = custom;
+    const code = failing?.(cmd) ? 1 : 0;
     return {
       stdout: new Blob([out]).stream(), stderr: new Blob([""]).stream(), kill() {},
-      exited: (async () => { if (opts.stdin instanceof Blob) call.stdin = await opts.stdin.text(); return 0; })(),
+      exited: (async () => { if (opts.stdin instanceof Blob) call.stdin = await opts.stdin.text(); return code; })(),
     };
   },
 };
@@ -532,9 +535,15 @@ test("Caddy: mit Tailnet-Vorschau zusätzlich ein nur lokaler HTTP-Port pro Slot
 /** Simulierte Welt für Vorschau-Tests: offene PRs pro Issue (sha), vorhandene Vorschau-Container. */
 const REPO = "BPMspaceUG/bpm-taildash";
 const reviewIssue = (n: number) => ({ number: n, title: "T", body: "B", url: `u${n}`, labels: [{ name: "factory:review" }], comments: [] });
-function previewWorld(o: { prs: Record<number, string>; previews?: { issue: number; sha: string; slot: number }[] }) {
+type WorldNode = { name: string; repo: string; issue: number };
+type World = { prs: Record<number, string>; previews?: { issue: number; sha: string; slot: number }[]; nodes?: WorldNode[] };
+function previewWorld(o: World) {
   const names = (o.previews ?? []).map((p) => ({ ...p, name: `sf-preview-bpmspaceug-bpm-taildash-${p.issue}` }));
+  const nodes = [...(o.nodes ?? [])];
   respond = (cmd) => {
+    // Tailscale-Nodes der Vorschauen (Label sf.preview-ts=1), Ausgabe: Name, Repo, Issue
+    if (cmd[0] === "docker" && cmd[1] === "ps" && cmd.includes("label=sf.preview-ts=1")) return nodes.map((n) => `${n.name}\t${n.repo}\t${n.issue}`).join("\n");
+    if (cmd[0] === "docker" && cmd[1] === "rm") { const i = nodes.findIndex((n) => n.name === cmd.at(-1)); if (i >= 0) nodes.splice(i, 1); }
     if (cmd[0] === "gh" && cmd[1] === "pr" && cmd[2] === "list") {
       const n = Number(argAfter(cmd, "--head")!.split("/")[1]);
       const sha = o.prs[n];
@@ -552,7 +561,7 @@ function previewWorld(o: { prs: Record<number, string>; previews?: { issue: numb
     return undefined;
   };
 }
-async function previewTick(o: { prs: Record<number, string>; previews?: { issue: number; sha: string; slot: number }[] },
+async function previewTick(o: World,
   extra: Partial<Config> = {}, authKey: string | null = "tskey-auth-x") {
   const saved = process.env.TS_AUTHKEY;
   if (authKey === null) delete process.env.TS_AUTHKEY; else process.env.TS_AUTHKEY = authKey;
@@ -564,13 +573,14 @@ async function previewTick(o: { prs: Record<number, string>; previews?: { issue:
   calls.length = 0;
   const config = cfg({ repos: [REPO], preview: { host: "1.2.3.4" }, tailnetHost: "factory-1.tail1234.ts.net", ...extra });
   try { await tick(config); } finally {
-    console.log = origLog; respond = null;
+    console.log = origLog; respond = null; failing = null;
     if (saved === undefined) delete process.env.TS_AUTHKEY; else process.env.TS_AUTHKEY = saved;
   }
   const dockerRuns = calls.filter((x) => x.cmd[0] === "docker" && x.cmd[1] === "run").map((x) => x.cmd);
   const notice = calls.find((x) => x.cmd[0] === "gh" && x.cmd[1] === "pr" && x.cmd[2] === "comment")?.stdin ?? "";
   const removed = calls.filter((x) => x.cmd[0] === "docker" && x.cmd[1] === "rm").map((x) => x.cmd.at(-1));
-  return { config, dockerRuns, notice, removed, logged, nodeRuns: dockerRuns.filter((c) => c.includes("tailscale/tailscale:stable")) };
+  const dockerCalls = calls.filter((x) => x.cmd[0] === "docker").map((x) => x.cmd.slice(1));
+  return { config, dockerRuns, dockerCalls, notice, removed, logged, nodeRuns: dockerRuns.filter((c) => c.includes("tailscale/tailscale:stable")) };
 }
 const labelsOf = (cmd: string[]) => cmd.flatMap((a, i) => (cmd[i - 1] === "--label" ? [a] : []));
 const envOf = (cmd: string[]) => cmd.flatMap((a, i) => (cmd[i - 1] === "-e" ? [a] : []));
@@ -633,4 +643,53 @@ test("Ohne TS_AUTHKEY oder ohne verwertbares tailnetHost: Kommentar wie bisher, 
   }
   const hints = cases.flatMap((r) => r.logged).filter((l) => l.includes("preview:tailnet-skipped"));
   assert.equal(hints.length, 2, "einmal ohne Key, einmal ohne tailnetHost (je Grund nur einmal)");
+});
+
+// #75: Abmelden vor dem Löschen, verwaiste Nodes wegräumen, Statusseiten-Sidecar nie anfassen
+const NODE = (issue: number) => `sf-preview-ts-bpmspaceug-bpm-taildash-${issue}`;
+const touching = (calls: string[][], name: string) => calls.filter((c) => c[0] !== "ps" && c.some((a) => a === name || a === `${name}-state`));
+
+test("Vorschau entfernen: erst Node abmelden, dann Container, dann State-Volume löschen", async () => {
+  const r = await previewTick({ prs: {}, previews: [{ issue: 41, sha: "s1", slot: 1 }], nodes: [{ name: NODE(41), repo: REPO, issue: 41 }] });
+  assert.deepEqual(touching(r.dockerCalls, NODE(41)), [
+    ["exec", NODE(41), "tailscale", "logout"],
+    ["rm", "-f", NODE(41)],
+    ["volume", "rm", `${NODE(41)}-state`],
+  ]);
+});
+
+test("Vorschau entfernen: schlägt das Abmelden fehl, wird trotzdem aufgeräumt und der Fehler geloggt", async () => {
+  const world = { prs: {}, previews: [{ issue: 42, sha: "s1", slot: 1 }], nodes: [{ name: NODE(42), repo: REPO, issue: 42 }] };
+  failing = (cmd) => cmd[0] === "docker" && cmd[1] === "exec"; // previewTick setzt es danach zurück
+  const r = await previewTick(world);
+  assert.deepEqual(touching(r.dockerCalls, NODE(42)).map((c) => c.slice(0, 2)), [["exec", NODE(42)], ["rm", "-f"], ["volume", "rm"]]);
+  const err = r.logged.find((l) => l.includes("preview:tailnet-logout-failed"));
+  assert.ok(err, "Fehler beim Abmelden wird geloggt");
+  assert.ok(err!.includes(NODE(42)));
+});
+
+test("Neuer Stand: alter Node wird abgemeldet und samt Volume gelöscht, der neue startet danach unter demselben Namen", async () => {
+  const r = await previewTick({ prs: { 43: "s2" }, previews: [{ issue: 43, sha: "s1", slot: 1 }], nodes: [{ name: NODE(43), repo: REPO, issue: 43 }] });
+  const steps = touching(r.dockerCalls, NODE(43)).map((c) => c[0] === "run" ? "run" : c.slice(0, 2).join(" "));
+  assert.deepEqual(steps.slice(0, 3), ["exec " + NODE(43), "rm -f", "volume rm"]);
+  assert.equal(steps.at(-1), "run");
+  assert.ok(envOf(r.nodeRuns[0]).includes("TS_HOSTNAME=bpm-taildash-43-dev"), "ohne -1-Suffix");
+});
+
+test("Verwaiste Vorschau-Nodes (keine Vorschau mit gleichem Repo und Issue) werden im nächsten Zyklus samt Volume entfernt", async () => {
+  const r = await previewTick({ prs: { 44: "s1" }, previews: [{ issue: 44, sha: "s1", slot: 1 }], nodes: [
+    { name: NODE(44), repo: REPO, issue: 44 }, // gehört zu einer laufenden Vorschau: bleibt
+    { name: NODE(45), repo: REPO, issue: 45 }, // Vorschau weg (z. B. Runner-Absturz)
+    { name: "sf-preview-ts-o-weg-7", repo: "o/weg", issue: 7 }, // Repo nicht mehr konfiguriert
+  ] });
+  assert.deepEqual(touching(r.dockerCalls, NODE(44)), []);
+  for (const name of [NODE(45), "sf-preview-ts-o-weg-7"]) {
+    assert.deepEqual(touching(r.dockerCalls, name), [["exec", name, "tailscale", "logout"], ["rm", "-f", name], ["volume", "rm", `${name}-state`]], name);
+  }
+});
+
+test("Aufräumen fasst die Statusseiten-Sidecar nie an, auch wenn sie als Vorschau-Node gelistet würde", async () => {
+  const r = await previewTick({ prs: {}, previews: [{ issue: 46, sha: "s1", slot: 1 }],
+    nodes: [{ name: "sf-status-ts", repo: REPO, issue: 46 }, { name: "sf-status-ts", repo: "o/weg", issue: 1 }] });
+  assert.deepEqual(touching(r.dockerCalls, "sf-status-ts"), []);
 });

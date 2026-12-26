@@ -17,5 +17,5 @@ Nächste freie ID: SF-16
 | SF-11 | Countdown oben, Reload-Button | Planned | features/SF-11-countdown-top-and-reload-button/ |
 | SF-12 | Kacheln einklappen und Rahmenfarbe für viele Repos | Planned | features/SF-12-pr-card-collapse-and-action-border/ |
 | SF-13 | Sidecar-Tailnet-Hostname an bpm-Konvention anpassen | Planned | features/SF-13-sidecar-hostname-bpm-prefix/ |
-| SF-14 | Kacheln nach Orga gruppiert mit Kürzel, Badge statt Zähler-Text, Orga-Filter | Planned | features/SF-14-pr-card-orga-grouping-and-filter/ |
+| SF-14 | Kacheln nach Orga gruppiert mit Kürzel, Badge statt Zähler-Text, Orga-Filter | In Review | features/SF-14-pr-card-orga-grouping-and-filter/ |
 | SF-15 | Doku, Offline-Verhalten und Concurrency-Regel für den self-hosted Runner (v2, reduzierter Scope) | Planned | features/SF-15-ico-self-hosted-runner/ |

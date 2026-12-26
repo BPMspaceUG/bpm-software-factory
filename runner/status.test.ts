@@ -5,7 +5,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import {
-  boardUrl, createJobSource, formatRuntime, readDevLinks, createPrSource, fetchOpenPrs, langFromUrl, parseLang, readBuildInfo, t, TRANSLATIONS, createOwnerType, DEFAULT_STATUS_PORT, inspectFactoryContainers, jobRows, readTail, RECENT_MAX_ROWS, recentRuns, renderStatusPage, STATUS_REFRESH_SECONDS, startStatusServer, statusPort, createRunnerSource, fetchOrgRunner, RunnerNotFoundError,
+  boardUrl, ORGAS, ORGA_KEYS, orgaOf, orgaRows, repoLabel, createJobSource, formatRuntime, readDevLinks, createPrSource, fetchOpenPrs, langFromUrl, parseLang, orgaFilterFromUrl, parseOrgaFilter, readBuildInfo, t, TRANSLATIONS, createOwnerType, DEFAULT_STATUS_PORT, inspectFactoryContainers, jobRows, readTail, RECENT_MAX_ROWS, recentRuns, renderStatusPage, STATUS_REFRESH_SECONDS, startStatusServer, statusPort, createRunnerSource, fetchOrgRunner, RunnerNotFoundError,
 } from "./status.ts";
 import type { AddressInfo } from "node:net";
 import { once } from "node:events";
@@ -586,7 +586,7 @@ test("PR-Quelle: Fehler und Zeitlimit treffen nur die Karte dieses Repos, nächs
 /** Die Karte eines Repos aus der Seite (von <article data-repo="…"> bis </article>). */
 const card = (html: string, repo: string) => html.match(new RegExp(`<article class="pr-card[^"]*" data-repo="${repo}">[\\s\\S]*?</article>`))?.[0] ?? "";
 
-test("Seite: eine Karte pro Repo mit „X offen“ (Drafts zählen mit), PRs mit Nummer, Link und genau einem Chip", () => {
+test("Seite: eine Karte pro Repo mit PR-Zahl im Badge (Drafts zählen mit), PRs mit Nummer, Link und genau einem Chip", () => {
   const html = page({
     jobs: jobRows([job("acme/shop", 12)], NOW),
     prCards: [
@@ -597,12 +597,12 @@ test("Seite: eine Karte pro Repo mit „X offen“ (Drafts zählen mit), PRs mit
   assert.equal(html.match(/<article class="pr-card/g)?.length, 2);
   const shop = card(html, "acme/shop");
   assert.match(shop, /acme\/shop/);
-  assert.match(shop, /4 offen/);
+  assert.match(shop, /<span class="badge-count"[^>]*>4<\/span>/);
   assert.match(shop, /#1 <a href="https:\/\/github.com\/acme\/shop\/pull\/1"[^>]*>PR 1<\/a>/);
   const chips = [...shop.matchAll(/<span class="chip [\w-]+">([^<]*)<\/span>/g)].map((m) => m[1]);
   assert.deepEqual(chips, ["bereit zu mergen", "Konflikt mit main", "Entwurf", "wird geprüft"]);
   const blog = card(html, "acme/blog");
-  assert.match(blog, /0 offen/);
+  assert.match(blog, /<span class="badge-count"[^>]*>0<\/span>/);
   assert.match(blog, /Kein Rückstand/);
   assert.doesNotMatch(blog, /<li/);
   assert.match(html, /<td>acme\/shop<\/td>/, "Job-Tabelle bleibt");
@@ -641,9 +641,9 @@ test("Seite: Fehler betrifft nur die Karte des Repos, Fehlertext escaped; noch n
   assert.match(card(html, "acme/shop"), /GitHub-Abfrage fehlgeschlagen/);
   assert.match(card(html, "acme/shop"), /&lt;script&gt;x&lt;\/script&gt; rate limit/);
   assert.doesNotMatch(card(html, "acme/blog"), /fehlgeschlagen/);
-  assert.match(card(html, "acme/blog"), /1 offen/);
+  assert.match(card(html, "acme/blog"), /<span class="badge-count"[^>]*>1<\/span>/);
   assert.match(card(html, "acme/new"), /werden geladen/);
-  assert.doesNotMatch(card(html, "acme/new"), /offen|fehlgeschlagen/);
+  assert.doesNotMatch(card(html, "acme/new"), /offen|fehlgeschlagen|badge-count/);
   assert.match(html, /<td>acme\/shop<\/td>/);
 });
 
@@ -1015,14 +1015,14 @@ test("Typografie: Titel in Big Shoulders, Fließtext in Public Sans, PR-Nummern/
   const sans = "'Public Sans', system-ui, sans-serif";
   const mono = "'IBM Plex Mono', system-ui, sans-serif";
   assert.equal(family("body"), sans);
-  assert.equal(family(".pr-card h3"), display);
+  assert.equal(family(".pr-card h4"), display);
   assert.equal(family(".site-header h1"), display);
   // Die PR-Nummer ist ein Textknoten "#N" im <li> (kein eigenes Element); der PR-Titel-Link bleibt Fließtext.
   assert.equal(family(".pr-card li"), mono);
   assert.equal(family(".pr-card li a"), sans);
   assert.equal(family(".chip"), mono);
   assert.equal(family(".checks"), mono);
-  assert.equal(family(".pr-card .count"), mono);
+  assert.equal(family(".pr-card .badge-count"), mono);
   for (const m of css.matchAll(/font-family:\s*([^;}]+)/g)) assert.match(m[1].trim(), /, system-ui, sans-serif$/, `Fallback fehlt: ${m[1]}`);
 });
 
@@ -1036,14 +1036,14 @@ test("Seite: externe Links (Issue, PR, Board, DEV) öffnen in neuem Tab, Sprachu
   });
   const links = [...html.matchAll(/<a [^>]*>/g)].map((m) => m[0]);
   const blank = ` target="_blank" rel="noopener noreferrer"`;
-  const external = links.filter((a) => !/href="\?lang=/.test(a));
-  const internal = links.filter((a) => /href="\?lang=/.test(a));
+  const external = links.filter((a) => !/href="\?/.test(a));
+  const internal = links.filter((a) => /href="\?/.test(a));
   for (const href of ["github.com/acme/shop/issues/12", "github.com/acme/shop/pull/1", "github.com/orgs/acme/projects/3", "dev.example/"]) {
     assert.ok(external.some((a) => a.includes(href)), `Link fehlt: ${href}`);
   }
   assert.equal(links.filter((a) => a.includes("issues/12")).length, 2, "Issue-Link in beiden Job-Tabellen");
   for (const a of external) assert.ok(a.includes(blank), `ohne neuen Tab: ${a}`);
-  assert.equal(internal.length, 3, "EN, DE und Logo");
+  assert.equal(internal.length, 7, "EN, DE, Logo und die Orga-Filter Alle/ICO/MITSM/BPM (SF-14.3)");
   for (const a of internal) assert.doesNotMatch(a, /target=/, `intern im selben Tab: ${a}`);
 });
 
@@ -1191,4 +1191,292 @@ test("Server: /runner.json ohne Runner-Quelle oder Config meldet not-configured"
       server.close();
     }
   }
+});
+
+// SF-14.1 (#65): Orga aus dem Repo-String und Kürzel im Kartenkopf.
+test("orgaOf: Teil vor dem ersten „/“, ohne „/“ der ganze String (EC-3)", () => {
+  assert.equal(orgaOf("BPMspaceUG/bpm-software-factory"), "BPMspaceUG");
+  assert.equal(orgaOf("International-Certification-Org/ico-web"), "International-Certification-Org");
+  assert.equal(orgaOf("acme/shop/extra"), "acme");
+  assert.equal(orgaOf("lonely"), "lonely");
+  assert.equal(orgaOf(""), "");
+});
+
+test("ORGAS/repoLabel: BPM und ICO gekürzt, unbekannte Orga und Repo ohne „/“ unverändert (AK-1–AK-3)", () => {
+  assert.deepEqual(ORGAS.map((o) => [o.key, o.abbr, o.owner]), [
+    ["ico", "ICO", "International-Certification-Org"], ["mitsm", "MITSM", null], ["bpm", "BPM", "BPMspaceUG"],
+  ]);
+  assert.equal(repoLabel("BPMspaceUG/bpm-software-factory"), "BPM/bpm-software-factory");
+  assert.equal(repoLabel("International-Certification-Org/ico-web"), "ICO/ico-web");
+  assert.equal(repoLabel("acme/shop"), "acme/shop");
+  assert.equal(repoLabel("lonely"), "lonely");
+  assert.equal(repoLabel("constructor/x"), "constructor/x", "kein Treffer über Object.prototype");
+});
+
+test("Seite: Kartenkopf zeigt BPM/…, ICO/…, unbekannte Orga voll; data-repo bleibt der volle Name (AK-1–AK-3)", () => {
+  const html = page({
+    prCards: [
+      { repo: "BPMspaceUG/bpm-software-factory", status: "ok", prs: [] },
+      { repo: "International-Certification-Org/ico-web", status: "pending" },
+      { repo: "acme/shop", status: "error", error: "x" },
+      { repo: "lonely", status: "ok", prs: [] },
+    ],
+  });
+  const h4 = (repo: string) => card(html, repo).match(/<h4[^>]*>([^<]*)<\/h4>/)?.[1];
+  assert.equal(h4("BPMspaceUG/bpm-software-factory"), "BPM/bpm-software-factory");
+  assert.equal(h4("International-Certification-Org/ico-web"), "ICO/ico-web");
+  assert.equal(h4("acme/shop"), "acme/shop");
+  assert.equal(h4("lonely"), "lonely");
+  assert.match(card(html, "BPMspaceUG/bpm-software-factory"), /<h4 title="BPMspaceUG\/bpm-software-factory">/, "voller Name als Tooltip");
+  assert.doesNotMatch(card(html, "acme/shop"), /<h3/, "Kartentitel eine Ebene unter der Reihen-Überschrift (h3)");
+});
+
+test("Seite: Kartenkopf auf einer Zeile, Überlänge mit Ellipse (AK-4)", () => {
+  const h4 = rule(styleOf(page()), ".pr-card h4");
+  assert.match(h4, /white-space:\s*nowrap/);
+  assert.match(h4, /text-overflow:\s*ellipsis/);
+  assert.match(h4, /overflow:\s*hidden/);
+  assert.match(h4, /min-width:\s*0/);
+  assert.doesNotMatch(h4, /overflow-wrap:\s*anywhere/);
+  assert.doesNotMatch(rule(styleOf(page()), ".pr-card header"), /flex-wrap:\s*wrap/, "Kopf bricht nicht um");
+});
+
+const badge = (cardHtml: string) => cardHtml.match(/<span class="badge-count"[^>]*>([^<]*)<\/span>/);
+
+test("Seite: Karte „ok“ zeigt oben rechts einen Badge mit der nackten Zahl (auch 0) statt „N offen“ (AK-5)", () => {
+  const prs = (n: number) => Array.from({ length: n }, (_, i) => pr(i + 1));
+  const html = page({
+    prCards: [
+      { repo: "acme/zero", status: "ok", prs: [] },
+      { repo: "acme/one", status: "ok", prs: prs(1) },
+      { repo: "acme/many", status: "ok", prs: prs(12) },
+    ],
+  });
+  assert.equal(badge(card(html, "acme/zero"))?.[1], "0");
+  assert.equal(badge(card(html, "acme/one"))?.[1], "1");
+  assert.equal(badge(card(html, "acme/many"))?.[1], "12");
+  for (const repo of ["acme/zero", "acme/one", "acme/many"]) {
+    const c = card(html, repo);
+    assert.doesNotMatch(c.replace(/<span class="badge-count"[^>]*>/, ""), /\d+ offen/, "kein Fließtext „N offen“ mehr");
+    assert.match(c, /<header>[\s\S]*<span class="badge-count"[^>]*>\d+<\/span><\/header>/, "Badge ist letztes Element im Kopf (rechts)");
+  }
+  assert.match(badge(card(html, "acme/one"))?.[0] ?? "", /aria-label="1 offen"/, "Screenreader hört weiter „N offen“");
+  const en = renderStatusPage({ jobs: [], board: null, updatedAt: NOW, stale: false, recent: [], prCards: [{ repo: "acme/one", status: "ok", prs: prs(1) }] }, { lang: "en" });
+  assert.match(badge(card(en, "acme/one"))?.[0] ?? "", /aria-label="1 open"/);
+});
+
+test("Seite: Karten „pending“ und „error“ zeigen keinen Badge (AK-6)", () => {
+  const html = page({
+    prCards: [
+      { repo: "acme/new", status: "pending" },
+      { repo: "acme/bad", status: "error", error: "rate limit" },
+    ],
+  });
+  assert.equal(badge(card(html, "acme/new")), null);
+  assert.equal(badge(card(html, "acme/bad")), null);
+  assert.match(card(html, "acme/bad"), /<article class="pr-card error"/, "Fehlerrahmen bleibt");
+});
+
+test("CSS: Badge rund, wächst mit der Zahl, Hintergrund aus SF-8-Akzent statt Ampelfarben (EC-4)", () => {
+  const css = styleOf(page());
+  const b = rule(css, ".pr-card .badge-count");
+  assert.match(b, /background:\s*var\(--accent\)/);
+  assert.doesNotMatch(b, /--(good|warn)/);
+  assert.match(b, /border-radius:\s*999px/);
+  assert.match(b, /min-width:\s*[\d.]+(rem|em)/, "einstellig rund");
+  assert.match(b, /white-space:\s*nowrap/);
+  assert.doesNotMatch(b, /(?<![-\w])width:|overflow:\s*hidden/, "keine feste Breite, nichts abgeschnitten");
+  assert.match(b, /flex-shrink:\s*0/, "Badge wird von langem Namen nicht gequetscht");
+});
+
+// SF-14.2 (#66): Karten in festen Orga-Reihen ICO, MITSM, BPM, danach Zusatz-Orgas in Erstauftritts-Reihenfolge.
+const okCard = (repo: string) => ({ repo, status: "ok" as const, prs: [] });
+const rowSummary = (cards: Parameters<typeof orgaRows>[0]) =>
+  orgaRows(cards).map((r) => [r.key, r.heading, r.cards.map((c) => c.repo)]);
+
+test("orgaRows: feste Reihen ico, mitsm, bpm in dieser Reihenfolge, leere Reihe bleibt erhalten (AK-7, EC-1)", () => {
+  assert.deepEqual(ORGA_KEYS, ["ico", "mitsm", "bpm"]);
+  assert.deepEqual(rowSummary([
+    okCard("BPMspaceUG/bpm-software-factory"),
+    okCard("International-Certification-Org/ico-web"),
+    okCard("BPMspaceUG/taildash"),
+  ]), [
+    ["ico", "ICO", ["International-Certification-Org/ico-web"]],
+    ["mitsm", "MITSM", []],
+    ["bpm", "BPM", ["BPMspaceUG/bpm-software-factory", "BPMspaceUG/taildash"]],
+  ]);
+  assert.deepEqual(rowSummary([]), [["ico", "ICO", []], ["mitsm", "MITSM", []], ["bpm", "BPM", []]]);
+});
+
+test("orgaRows: Zusatz-Orgas als eigene Reihen nach den dreien, in Erstauftritts-Reihenfolge; Repo ohne „/“ eigene Reihe (AK-8, EC-3)", () => {
+  assert.deepEqual(rowSummary([
+    okCard("zeta/a"),
+    okCard("BPMspaceUG/x"),
+    okCard("lonely"),
+    okCard("acme/b"),
+    okCard("zeta/c"),
+  ]), [
+    ["ico", "ICO", []],
+    ["mitsm", "MITSM", []],
+    ["bpm", "BPM", ["BPMspaceUG/x"]],
+    [null, "zeta", ["zeta/a", "zeta/c"]],
+    [null, "lonely", ["lonely"]],
+    [null, "acme", ["acme/b"]],
+  ]);
+});
+
+test("orgaRows: unbekannte Orga namens bpm/ico/mitsm (jede Schreibweise) landet nicht in der festen Reihe, sondern in einer eigenen", () => {
+  assert.deepEqual(rowSummary([okCard("bpm/a"), okCard("BPMspaceUG/x"), okCard("ICO/b"), okCard("mitsm"), okCard("bpm/c")]), [
+    ["ico", "ICO", []],
+    ["mitsm", "MITSM", []],
+    ["bpm", "BPM", ["BPMspaceUG/x"]],
+    [null, "bpm", ["bpm/a", "bpm/c"]],
+    [null, "ICO", ["ICO/b"]],
+    [null, "mitsm", ["mitsm"]],
+  ]);
+  const html = renderStatusPage({ jobs: [], board: null, updatedAt: NOW, stale: false, recent: [], prCards: [okCard("bpm/a"), okCard("BPMspaceUG/x")] }, { orga: "bpm" });
+  assert.deepEqual([...html.matchAll(/data-repo="([^"]*)"/g)].map((m) => m[1]), ["BPMspaceUG/x"], "Filter bpm trifft nur die feste Reihe");
+});
+
+test("orgaRows: Karten-Objekte unverändert durchgereicht, Eingabe nicht verändert", () => {
+  const cards = [okCard("acme/b"), okCard("BPMspaceUG/x")];
+  const rows = orgaRows(cards);
+  assert.equal(rows.find((r) => r.heading === "acme")?.cards[0], cards[0]);
+  assert.deepEqual(cards.map((c) => c.repo), ["acme/b", "BPMspaceUG/x"]);
+});
+
+const orgaRowHtml = (html: string, key: string) =>
+  html.match(new RegExp(`<section class="orga-row" data-(?:orga|owner)="${key}">[\\s\\S]*?</section>`))?.[0] ?? "";
+
+test("Seite: Karten stehen in Reihen ICO, MITSM, BPM mit eigener Überschrift, Zusatz-Orga danach (AK-7, AK-8)", () => {
+  const html = page({ prCards: [okCard("BPMspaceUG/a"), okCard("acme/shop"), okCard("International-Certification-Org/b"), okCard("BPMspaceUG/c")] });
+  const order = [...html.matchAll(/<section class="orga-row" data-(?:orga|owner)="([^"]*)">\n<h3 class="orga-heading">([^<]*)<\/h3>/g)].map((m) => [m[1], m[2]]);
+  assert.deepEqual(order, [["ico", "ICO"], ["mitsm", "MITSM"], ["bpm", "BPM"], ["acme", "acme"]]);
+  const repos = (key: string) => [...orgaRowHtml(html, key).matchAll(/data-repo="([^"]*)"/g)].map((m) => m[1]);
+  assert.deepEqual(repos("bpm"), ["BPMspaceUG/a", "BPMspaceUG/c"]);
+  assert.deepEqual(repos("ico"), ["International-Certification-Org/b"]);
+  assert.deepEqual(repos("acme"), ["acme/shop"]);
+  assert.match(orgaRowHtml(html, "bpm"), /<div class="pr-cards">/, "Karten-Raster pro Reihe");
+});
+
+test("Seite: Orga ohne Repo zeigt Überschrift und „Noch keine Repos“ (DE/EN) (EC-1)", () => {
+  const de = orgaRowHtml(page({ prCards: [okCard("BPMspaceUG/a")] }), "mitsm");
+  assert.match(de, /<h3 class="orga-heading">MITSM<\/h3>\n<p class="empty">Noch keine Repos\.<\/p>/);
+  assert.doesNotMatch(de, /pr-card/);
+  const en = renderStatusPage({ jobs: [], board: null, updatedAt: NOW, stale: false, recent: [], prCards: [] }, { lang: "en" });
+  assert.match(orgaRowHtml(en, "ico"), /<p class="empty">No repos yet\.<\/p>/);
+});
+
+test("Seite: ohne prCards kein PR-Abschnitt und keine Orga-Reihen", () => {
+  const html = bodyOf(page());
+  assert.doesNotMatch(html, /class="orga-row"/);
+  assert.doesNotMatch(html, /Offene Pull Requests/);
+});
+
+// Orga-Filter per ?orga= (SF-14.3, #67).
+
+test("parseOrgaFilter: ico/mitsm/bpm in beliebiger Schreibweise, sonst null = alle (AK-10, AK-11)", () => {
+  assert.equal(parseOrgaFilter("bpm"), "bpm");
+  assert.equal(parseOrgaFilter("ICO"), "ico");
+  assert.equal(parseOrgaFilter("MitSM"), "mitsm");
+  for (const v of ["", "acme", "BPMspaceUG", " bpm", "bpm,ico", null, undefined, 3, ["bpm"]]) assert.equal(parseOrgaFilter(v), null, String(v));
+});
+
+test("orgaFilterFromUrl: liest ?orga= aus der Request-URL, wirft nie", () => {
+  assert.equal(orgaFilterFromUrl("/?orga=Bpm&lang=en"), "bpm");
+  assert.equal(orgaFilterFromUrl("/?lang=en&orga=mitsm"), "mitsm");
+  assert.equal(orgaFilterFromUrl("/?orga=xx"), null);
+  assert.equal(orgaFilterFromUrl("/"), null);
+  assert.equal(orgaFilterFromUrl(undefined), null);
+  assert.equal(orgaFilterFromUrl("//%%"), null);
+});
+
+test("Server: übergibt den Orga-Filter aus ?orga= an render, ungültig oder fehlend ergibt null", async () => {
+  const server = startStatusServer({ port: 0, render: async (lang, orga) => `${lang}:${orga}`, log: () => {} });
+  await once(server, "listening");
+  const { port } = server.address() as AddressInfo;
+  const get = async (q: string) => (await fetch(`http://127.0.0.1:${port}/${q}`)).text();
+  try {
+    assert.equal(await get("?orga=BPM&lang=en"), "en:bpm");
+    assert.equal(await get("?orga=acme"), "de:null");
+    assert.equal(await get(""), "de:null");
+  } finally {
+    server.close();
+  }
+});
+
+const filterCards = [okCard("BPMspaceUG/a"), okCard("International-Certification-Org/b"), okCard("acme/shop")];
+const filterView = { jobs: [], board: null, updatedAt: NOW, stale: false, recent: [], prCards: filterCards };
+const orgaKeys = (html: string) => [...html.matchAll(/<section class="orga-row" data-(?:orga|owner)="([^"]*)">/g)].map((m) => m[1]);
+
+test("Seite: Orga-Filter zeigt nur die gewählte Reihe, ohne Filter alle Reihen (AK-9, AK-10)", () => {
+  assert.deepEqual(orgaKeys(renderStatusPage(filterView)), ["ico", "mitsm", "bpm", "acme"]);
+  assert.deepEqual(orgaKeys(renderStatusPage(filterView, { orga: "bpm" })), ["bpm"]);
+  assert.deepEqual(orgaKeys(renderStatusPage(filterView, { orga: "ico" })), ["ico"]);
+  assert.deepEqual(orgaKeys(renderStatusPage(filterView, { orga: null })), ["ico", "mitsm", "bpm", "acme"]);
+});
+
+test("Seite: ?orga=mitsm ohne MITSM-Repos zeigt die MITSM-Reihe mit „Noch keine Repos“ (EC-2)", () => {
+  const html = renderStatusPage(filterView, { orga: "mitsm" });
+  assert.deepEqual(orgaKeys(html), ["mitsm"]);
+  assert.match(orgaRowHtml(html, "mitsm"), /<p class="empty">Noch keine Repos\.<\/p>/);
+});
+
+test("Seite: Orga-Filter lässt Laufende Jobs und Kürzlich beendet ungefiltert", () => {
+  const jobs = [{ repo: "acme/shop", issue: "1", issueUrl: null, phase: "build", mode: "auto", runtimeMs: 0 }];
+  const recent = [{ repo: "acme/shop", issue: "2", issueUrl: null, phase: "build", mode: "auto", status: "done", durationMs: 0, endedAt: "z" }];
+  const html = renderStatusPage({ ...filterView, jobs, recent }, { orga: "bpm" });
+  assert.equal(bodyOf(html).match(/<td>acme\/shop<\/td>/g)?.length, 2);
+});
+
+const filterBar = (html: string) => html.match(/<nav class="orga-filter"[^>]*>[\s\S]*?<\/nav>/)?.[0] ?? "";
+const filterLinks = (html: string) =>
+  [...filterBar(html).matchAll(/<a href="([^"]*)"( aria-current="true")?>([^<]*)<\/a>/g)].map((m) => [m[3], m[1], !!m[2]]);
+
+test("Seite: Filter-Links Alle/ICO/MITSM/BPM in der Leiste von „Jetzt neu laden“, ohne Filter „Alle“ aktiv (AK-9, AK-12)", () => {
+  const html = bodyOf(renderStatusPage(filterView));
+  assert.match(html, /<div class="refresh-bar">(?:(?!<\/div>)[\s\S])*?<button type="button" id="refresh-now"(?:(?!<\/div>)[\s\S])*?<nav class="orga-filter"/);
+  assert.match(filterBar(html), /<nav class="orga-filter" aria-label="Orga-Filter">/);
+  assert.doesNotMatch(filterBar(html), /hidden/, "ohne JavaScript sichtbar");
+  assert.deepEqual(filterLinks(html), [
+    ["Alle", "?", true], ["ICO", "?orga=ico", false], ["MITSM", "?orga=mitsm", false], ["BPM", "?orga=bpm", false],
+  ]);
+  assert.deepEqual(filterLinks(renderStatusPage(filterView, { lang: "de" })).map((l) => l[1]),
+    ["?lang=de", "?lang=de&amp;orga=ico", "?lang=de&amp;orga=mitsm", "?lang=de&amp;orga=bpm"], "gewählte Sprache bleibt erhalten");
+  assert.equal(filterLinks(renderStatusPage(filterView, { lang: "en" }))[0][0], "All");
+  assert.match(filterBar(renderStatusPage(filterView, { lang: "en" })), /aria-label="Organisation filter"/);
+});
+
+test("Seite: mit ?orga= ist nur dessen Link aktiv, Links behalten die gewählte Sprache, keine Links für Zusatz-Orgas (AK-10)", () => {
+  assert.deepEqual(filterLinks(renderStatusPage(filterView, { lang: "en", orga: "mitsm" })), [
+    ["All", "?lang=en", false], ["ICO", "?lang=en&amp;orga=ico", false], ["MITSM", "?lang=en&amp;orga=mitsm", true], ["BPM", "?lang=en&amp;orga=bpm", false],
+  ]);
+});
+
+test("Seite: Sprachumschalter, Meta-Refresh, Countdown und „Jetzt neu laden“ behalten den gewählten Filter", () => {
+  const html = renderStatusPage(filterView, { lang: "en", orga: "bpm" });
+  assert.ok(html.includes(`<a href="?lang=de&amp;orga=bpm" lang="de"`), "Sprachumschalter");
+  assert.ok(html.includes(`<noscript><meta http-equiv="refresh" content="30; url=?lang=en&amp;orga=bpm"></noscript>`), "Meta-Refresh");
+  const run = runCountdown(html);
+  run.button.click?.();
+  assert.equal(decodeAttr(run.state.goneTo ?? ""), "?lang=en&orga=bpm", "Button");
+  const timed = runCountdown(html);
+  for (let i = 0; i < STATUS_REFRESH_SECONDS; i++) timed.tick();
+  assert.equal(decodeAttr(timed.state.goneTo ?? ""), "?lang=en&orga=bpm", "Countdown");
+  // Filter ohne gewählte Sprache: Ziel nur ?orga=…
+  const noLang = renderStatusPage(filterView, { orga: "ico" });
+  assert.ok(noLang.includes(`content="30; url=?orga=ico"`));
+  const r = runCountdown(noLang); r.button.click?.();
+  assert.equal(r.state.goneTo, "?orga=ico");
+  assert.ok(noLang.includes(`<a href="?lang=en&amp;orga=ico" lang="en"`));
+  assert.deepEqual(filterLinks(noLang).map((l) => l[1]), ["?", "?orga=ico", "?orga=mitsm", "?orga=bpm"], "Filter-Links ohne lang");
+});
+
+test("Seite: ohne PR-Abschnitt (keine prCards) keine Orga-Filter-Leiste", () => {
+  for (const opts of [{}, { lang: "en" as const }, { orga: "bpm" as const }]) {
+    const html = renderStatusPage({ jobs: [], board: null, updatedAt: NOW, stale: false, recent: [] }, opts);
+    assert.doesNotMatch(html, /class="orga-filter"/);
+    assert.match(html, /<div class="refresh-bar">/, "Countdown-Leiste bleibt");
+  }
+  assert.match(renderStatusPage(filterView), /<nav class="orga-filter"/);
 });

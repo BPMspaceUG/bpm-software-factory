@@ -1,45 +1,45 @@
-# SF-15: Self-hosted GitHub Actions Runner für ICO-Repos
+# SF-15: Doku, Offline-Verhalten und Concurrency-Regel für den self-hosted Runner
 
 **Status:** Planned
-**Erstellt:** 2026-12-25
+**Erstellt:** 2026-12-26
+**Revision:** v2 — von der Factory am 2026-12-25 beim ersten Check abgelehnt (nicht baubar/prüfbar in diesem Repo), Scope auf das reduziert, was `bpm-software-factory` selbst liefern und testen kann. v1 stand unter demselben Pfad, Begründung siehe Decision Log.
 
 ## Abhängigkeiten
-- Keine (die Installation des Runners selbst läuft separat, siehe "Außerhalb des Umfangs")
+- `BPMspaceUG/bpm-lenovo-ai-lab#16` — Installation und Registrierung des self-hosted Runners bei `International-Certification-Org`. AK-4 (Health-Check) braucht einen existierenden Runner, um sinnvoll getestet zu werden; AK-1 bis AK-3 sind unabhängig davon prüfbar (reine Doku bzw. Konfiguration, kein echter Runner nötig).
+- Folgeissue `International-Certification-Org/ico-platform#543` — die eigentliche Umstellung von `ico-platform` auf den Runner, blockiert durch `bpm-lenovo-ai-lab#16`, baut auf der hier entstehenden Doku auf.
 
 ## User Stories
-- Als Factory-Betreiber möchte ich, dass CI-Checks von Factory-PRs in `International-Certification-Org`-Repos auf einem self-hosted Runner auf diesem Rechner laufen, damit sie keine GitHub-gehosteten Actions-Minuten mehr verbrauchen und der Codex-Merge-Flow nicht durch ein Abrechnungslimit blockiert wird.
-- Als Factory-Betreiber möchte ich gewarnt werden, wenn der Runner länger offline ist, damit ich eingreifen kann, bevor sich Factory-PRs stauen.
+- Als Maintainer eines an die Factory angebundenen Repos möchte ich in einer kurzen Doku nachlesen können, wie ich meinen CI-Workflow auf den self-hosted Runner umstelle und was passiert, wenn er offline ist, damit ich das selbst und richtig mache.
+- Als Factory-Betreiber möchte ich, dass ein gleichzeitig laufender CI-Job und ein Factory-Build sich nicht gegenseitig verhungern lassen, damit weder das eine noch das andere grundlos über sein übliches Zeitlimit läuft.
+- Als Factory-Betreiber möchte ich einen Health-Check-Endpunkt für den Runner-Status haben, den taildash abfragen kann, damit eine Überwachung möglich ist (die Warnung selbst ist nicht Teil dieser Spec, siehe Außerhalb des Umfangs).
 
 ## Außerhalb des Umfangs
-- Die eigentliche Installation/Registrierung des Runners auf `lenovo-ai-lab` (Software, Service-Setup, Updates) — eigenes Issue/Tracking in `BPMspaceUG/bpm-lenovo-ai-lab` (installed-tools.md, Systemdateien-Kopien).
-- `BPMspaceUG`-Organisation — folgt in einem späteren Feature, hier nur `International-Certification-Org`.
-- Automatischer Rückfall auf GitHub-gehostete Runner, wenn der Runner offline ist (bewusst nicht gewünscht — würde das auslösende Abrechnungsproblem wieder herstellen).
-- Konkrete Isolations-/Sicherheitsmechanik des Runners (ephemeral vs. persistent, Containerisierung) — technische Entscheidung der Factory in `design.md`.
-- Konkrete Concurrency-Limits zwischen CI-Job und Factory-Build — technische Entscheidung der Factory in `design.md`; das geforderte Verhalten selbst steht in AK-5.
+- Installation/Registrierung des Runners selbst → `BPMspaceUG/bpm-lenovo-ai-lab#16`.
+- Die eigentliche Umstellung von `ico-platform` (oder jedem anderen Repo) auf den Runner → `International-Certification-Org/ico-platform#543` und Folgeissues pro Repo.
+- `BPMspaceUG`-Organisation (folgt später, eigenes Feature).
+- Die taildash-Warnung selbst (Schwellwert, Alarmierung) → eigenes Thema in `BPMspaceUG/bpm-taildash`, sobald der Health-Check-Endpunkt hier existiert.
+- Automatischer Rückfall auf GitHub-gehostete Runner bei Offline-Zustand (bewusst nicht gewünscht).
+- Konkrete Isolations-/Sicherheitsmechanik des Runners selbst (liegt in `bpm-lenovo-ai-lab#16`, nicht hier).
 
 ## Akzeptanzkriterien
-- [ ] AK-1: Angenommen ein Factory-PR in einem an `International-Certification-Org` angebundenen Repo wird erstellt oder aktualisiert, wenn dessen CI-Workflow auf den self-hosted Runner zielt, dann läuft der Check auf diesem Rechner statt auf einem GitHub-gehosteten Runner und meldet sein Ergebnis wie gewohnt über GitHub.
-- [ ] AK-2: Angenommen `ico-platform`s `checks`-Job (Redis-Service-Container, Lint, Typecheck, Tests, Build, Stryker-Mutation mit 100%-Schwelle, Audit) läuft auf dem self-hosted Runner, dann wird er grün und der bestehende Codex-Merge-Flow funktioniert unverändert.
-- [ ] AK-3: Angenommen ein Job ist auf dem self-hosted Runner gelaufen, dann sind dafür keine GitHub-gehosteten Actions-Minuten verbraucht worden.
-- [ ] AK-4: Angenommen der Runner bzw. der Rechner ist offline, wenn ein für ihn bestimmter Job ansteht, dann bleibt der Job auf GitHub-Seite in der Warteschlange, bis der Runner wieder verfügbar ist — kein automatischer Rückfall auf einen GitHub-gehosteten Runner.
-- [ ] AK-5: Angenommen ein CI-Job und ein Factory-Build laufen gleichzeitig auf demselben Rechner, wenn beide um Ressourcen konkurrieren, dann schließen beide innerhalb ihrer üblichen Zeitlimits ab (keiner blockiert den anderen dauerhaft).
-- [ ] AK-6: Angenommen der Runner ist länger als ein von der Factory festgelegter Schwellwert offline, wenn diese Schwelle überschritten wird, dann erscheint eine Warnung über taildash.
-- [ ] AK-7: Angenommen ein Repo in `International-Certification-Org` soll auf den self-hosted Runner umgestellt werden, dann geschieht das nur, wenn das Repo privat ist; ein öffentliches Repo wird nicht umgestellt.
-- [ ] AK-8: Angenommen ein Repo soll auf den self-hosted Runner umgestellt werden, dann ist in einer kurzen Factory-Doku nachlesbar, wie das Repo den Runner anspricht (z. B. per `runs-on`-Label) und was bei einem offline Runner passiert.
+- [ ] AK-1: Angenommen ein Maintainer eines an die Factory angebundenen Repos sucht, wie er auf den self-hosted Runner umstellt, wenn er die Factory-Doku öffnet, dann findet er dort das `runs-on`-Ziel (Label/Syntax), das er in seinem Workflow eintragen muss.
+- [ ] AK-2: Angenommen dieselbe Doku, wenn der Runner (bzw. der Rechner) offline ist, dann steht dort, dass der Job auf GitHub-Seite in der Warteschlange bleibt und es keinen automatischen Rückfall auf einen GitHub-gehosteten Runner gibt.
+- [ ] AK-3: Angenommen dieselbe Doku, dann steht dort als Regel, dass nur private Repos auf den self-hosted Runner umgestellt werden dürfen (öffentliche Repos/Fork-PRs nicht, aus Sicherheitsgründen).
+- [ ] AK-4: Angenommen ein CI-Job (auf dem self-hosted Runner, sobald er existiert) und ein Factory-Build laufen gleichzeitig auf demselben Rechner, wenn beide um Ressourcen konkurrieren, dann verhindert eine Konfiguration (z. B. `maxParallel`/Ressourcengrenzen) im Factory-Setup, dass einer den anderen dauerhaft verhungern lässt; die Grenze ist in der Config nachvollziehbar und mit einem Test belegt (z. B. zwei gleichzeitige simulierte Läufe schließen beide innerhalb ihrer üblichen Limits ab).
+- [ ] AK-5: Angenommen der Runner-Status soll überwacht werden, wenn ein HTTP-Health-Check-Endpunkt für den Runner (online/offline, grobe Auslastung) abgefragt wird, dann liefert er ein maschinenlesbares Ergebnis, das taildash später abfragen kann — auch wenn noch kein echter Runner registriert ist (dann meldet er z. B. "kein Runner konfiguriert" statt zu crashen).
 
 ## Edge Cases
-- EC-1: Mehrere ICO-Repos lösen gleichzeitig CI-Jobs aus (z. B. mehrere Factory-PRs parallel), alle zielen auf denselben self-hosted Runner. Jobs reihen sich ein (Standard-GitHub-Verhalten für self-hosted Runner); AK-5 sichert nur das Nicht-Verhungern gegenüber Factory-Builds, keine feste Jobs-Obergrenze.
-- EC-2: Ein Fork-PR eines ICO-Repos würde regulär versuchen, auf dem self-hosted Runner zu laufen (bekanntes GitHub-Sicherheitsrisiko bei self-hosted Runnern und Fork-PRs aus öffentlichen Repos). Ausgeschlossen durch AK-7: nur private Repos werden umgestellt.
-- EC-3: Der Runner stürzt während eines laufenden Jobs ab. GitHub markiert den Job als fehlgeschlagen/abgebrochen (Standard-GitHub-Verhalten); kein automatischer Retry durch dieses Feature gefordert.
+- EC-1: Der Health-Check-Endpunkt (AK-5) wird abgefragt, bevor `bpm-lenovo-ai-lab#16` erledigt ist. Verhalten: definierter, dokumentierter Zustand ("kein Runner konfiguriert"), kein Fehler/Crash.
+- EC-2: Ein Repo-Maintainer folgt der Doku (AK-1–3), obwohl sein Repo öffentlich ist. Verhalten: die Doku nennt das als harte Regel; eine technische Durchsetzung (z. B. ein Check, der das verhindert) ist nicht Teil dieser Spec, nur die dokumentierte Regel.
+- EC-3: Mehrere CI-Jobs und mehrere Factory-Builds konkurrieren gleichzeitig (nicht nur je einer). Verhalten: dieselbe Konfigurationsgrenze aus AK-4 gilt pauschal, keine Spezialbehandlung für mehr als zwei gleichzeitige Läufe in dieser Spec.
 
 ## Technische Anforderungen (optional)
-- Registrierung auf Org-Ebene bei `International-Certification-Org` (nicht pro Repo einzeln), damit jedes angebundene ICO-Repo den Runner ohne Einzel-Setup nutzen kann.
-- `ico-platform`s `checks`-Job braucht einen `redis:7.4-alpine`-Service-Container — der Runner muss das unterstützen (Docker verfügbar).
-- Monitoring über taildash; die konkrete Anbindung (Health-Vertrag 2.0 passt evtl. nicht 1:1, da kein Webdienst) entscheidet die Factory in `design.md`.
+- AK-1 bis AK-3 sind reine Dokumentation (z. B. ein neuer Abschnitt in `README.md` oder `docs/`), AK-4 und AK-5 sind Config bzw. ein kleiner Endpunkt im `runner/`-Dienst — die Factory entscheidet die genaue technische Umsetzung in `design.md`.
 
 ## Offene Fragen
-- [ ] Ab wie vielen Minuten Offline-Zeit soll taildash warnen (AK-6)? Vorschlag der Factory in `design.md`, kein Blocker für die Übergabe.
+- [ ] Soll der Health-Check-Endpunkt (AK-5) dem Health-Vertrag 2.0 (`/ping` + `/health`) folgen, obwohl die Factory kein klassischer Webdienst in diesem Sinn ist? Vorschlag der Factory in `design.md`, kein Blocker für die Übergabe.
 
 ## Product Decisions
-- Scope nur `International-Certification-Org`, `BPMspaceUG` folgt später: Robert, 2026-12-25 — der Abrechnungs-Notfall ist akut nur bei ICO, die Done-when-Kriterien im Ursprungs-Issue (#56) zielen ebenfalls nur auf `ico-platform`.
-- Kein automatischer Rückfall auf GitHub-gehostete Runner bei Offline-Zustand: Robert, 2026-12-25 — würde das auslösende Abrechnungsproblem wieder herstellen; stattdessen Warteschlange + taildash-Alarm.
+- Scope nur `International-Certification-Org`, `BPMspaceUG` folgt später: Robert, 2026-12-25 — der Abrechnungs-Notfall ist akut nur bei ICO.
+- Kein automatischer Rückfall auf GitHub-gehostete Runner bei Offline-Zustand: Robert, 2026-12-25 — würde das auslösende Abrechnungsproblem wieder herstellen; stattdessen Warteschlange + Monitoring.
+- Dreiteilung nach Ablehnung durch die Factory (2026-12-25): Robert, 2026-12-26 — Runner-Installation (`bpm-lenovo-ai-lab#16`), Factory-eigener Anteil (diese Spec, v2) und die `ico-platform`-Umstellung (`ico-platform#543`) als getrennte Issues in den jeweils zuständigen Repos, weil die Factory nur auf ihrem eigenen Branch arbeiten und nur dort Prüfbares abnehmen kann.

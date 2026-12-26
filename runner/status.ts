@@ -56,6 +56,7 @@ const DE = {
   "prs.none": "Kein Rückstand – keine offenen PRs.",
   "prs.error": "GitHub-Abfrage fehlgeschlagen, nächster Versuch in Kürze.",
   "prs.pending": "PRs werden geladen …",
+  "orga.empty": "Noch keine Repos.",
   "chip.ready": "bereit zu mergen",
   "chip.conflict": "Konflikt mit main",
   "chip.draft": "Entwurf",
@@ -107,6 +108,7 @@ export const TRANSLATIONS: Record<Lang, Record<TextKey, string>> = {
     "prs.none": "No backlog – no open PRs.",
     "prs.error": "GitHub request failed, retrying shortly.",
     "prs.pending": "PRs are loading …",
+    "orga.empty": "No repos yet.",
     "chip.ready": "ready to merge",
     "chip.conflict": "conflict with main",
     "chip.draft": "draft",
@@ -568,6 +570,31 @@ export function repoLabel(repo: string): string {
   return orga === repo ? repo : orgaAbbr(orga) + repo.slice(orga.length);
 }
 
+/** Feste Orga-Reihen der PR-Karten in dieser Reihenfolge (SF-14 AK-7); Überschrift ist der Schlüssel in Großbuchstaben. */
+export const ORGA_ROWS: readonly string[] = Object.freeze(["ico", "mitsm", "bpm"]);
+
+/** Eine Reihe PR-Karten einer Orga: Schlüssel (auch für `?orga=`), Überschrift und Karten in `repos`-Reihenfolge. */
+export type OrgaRow = { key: string; heading: string; cards: RepoPrCard[] };
+
+/** Reihen-Schlüssel eines Repos: Kürzel kleingeschrieben, für unbekannte Orgas der Orga-Name (SF-14). */
+function orgaRowKey(repo: string): string {
+  const orga = orgaOf(repo);
+  return Object.hasOwn(ORGA_ABBR, orga) ? ORGA_ABBR[orga].toLowerCase() : orga;
+}
+
+/** Gruppiert die Karten in Reihen: zuerst die festen ORGA_ROWS (auch leer, EC-1), dann jede weitere Orga
+ *  in der Reihenfolge ihres ersten Auftretens (AK-8, EC-3). */
+export function orgaRows(cards: readonly RepoPrCard[]): OrgaRow[] {
+  const rows = new Map<string, OrgaRow>(ORGA_ROWS.map((key) => [key, { key, heading: key.toUpperCase(), cards: [] }]));
+  for (const c of cards) {
+    const key = orgaRowKey(c.repo);
+    let row = rows.get(key);
+    if (!row) rows.set(key, row = { key, heading: orgaOf(c.repo), cards: [] });
+    row.cards.push(c);
+  }
+  return [...rows.values()];
+}
+
 function prCard(lang: Lang, c: RepoPrCard, devLinks: Record<string, string>): string {
   // SF-14 AK-5/AK-6: nur bei „ok“ ein Badge mit der nackten Zahl (auch 0); „N offen“ bleibt als Tooltip/Screenreader-Text.
   const count = c.status === "ok" ? escapeHtml(t(lang, "prs.open", { count: c.prs.length })) : "";
@@ -591,7 +618,13 @@ function prCard(lang: Lang, c: RepoPrCard, devLinks: Record<string, string>): st
 
 function prSection(lang: Lang, cards: RepoPrCard[] | undefined, devLinks: Record<string, string> = {}): string {
   if (!cards) return "";
-  return section(t(lang, "prs.title"), `<div class="pr-cards">\n${cards.map((c) => prCard(lang, c, devLinks)).join("\n")}\n</div>`);
+  const rows = orgaRows(cards).map((r) => {
+    const body = r.cards.length
+      ? `<div class="pr-cards">\n${r.cards.map((c) => prCard(lang, c, devLinks)).join("\n")}\n</div>`
+      : `<p class="empty">${escapeHtml(t(lang, "orga.empty"))}</p>`;
+    return `<section class="orga-row" data-orga="${escapeHtml(r.key)}">\n<h3 class="orga-heading">${escapeHtml(r.heading)}</h3>\n${body}\n</section>`;
+  });
+  return section(t(lang, "prs.title"), rows.join("\n"));
 }
 
 /** Logo von bpmspace.com, wie im Taildash-Vertrag (bpm-taildash src/Layout.php). */
@@ -731,6 +764,8 @@ th, td { text-align: left; padding: .3rem .8rem; border-bottom: 1px solid var(--
 .refresh-bar { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1rem; margin: 1rem 0; }
 .refresh-bar .meta { margin: 0; }
 .refresh-now { font: inherit; font-size: .8rem; padding: .2rem .6rem; color: var(--ink); background: var(--surface-2); border: 1px solid var(--ink-dim); border-radius: 4px; cursor: pointer; }
+.orga-row + .orga-row { margin-top: 1.5rem; }
+.orga-heading { margin: 0 0 .6rem; font-family: 'Big Shoulders Display', system-ui, sans-serif; font-size: 1.1rem; font-weight: 800; letter-spacing: .06em; color: var(--ink-dim); }
 .pr-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 22rem), 1fr)); gap: 1rem; }
 .pr-card { border: 1px solid var(--line); border-radius: 12px; padding: 1.15rem 1.2rem 1.3rem; background: var(--surface); min-width: 0; }
 .pr-card.error { border-color: var(--warn); background: var(--warn-bg); }

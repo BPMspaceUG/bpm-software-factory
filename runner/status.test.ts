@@ -5,7 +5,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import {
-  boardUrl, ORGA_ABBR, orgaOf, repoLabel, createJobSource, formatRuntime, readDevLinks, createPrSource, fetchOpenPrs, langFromUrl, parseLang, readBuildInfo, t, TRANSLATIONS, createOwnerType, DEFAULT_STATUS_PORT, inspectFactoryContainers, jobRows, readTail, RECENT_MAX_ROWS, recentRuns, renderStatusPage, STATUS_REFRESH_SECONDS, startStatusServer, statusPort, createRunnerSource, fetchOrgRunner, RunnerNotFoundError,
+  boardUrl, ORGA_ABBR, orgaOf, orgaRows, ORGA_ROWS, repoLabel, createJobSource, formatRuntime, readDevLinks, createPrSource, fetchOpenPrs, langFromUrl, parseLang, readBuildInfo, t, TRANSLATIONS, createOwnerType, DEFAULT_STATUS_PORT, inspectFactoryContainers, jobRows, readTail, RECENT_MAX_ROWS, recentRuns, renderStatusPage, STATUS_REFRESH_SECONDS, startStatusServer, statusPort, createRunnerSource, fetchOrgRunner, RunnerNotFoundError,
 } from "./status.ts";
 import type { AddressInfo } from "node:net";
 import { once } from "node:events";
@@ -1285,4 +1285,75 @@ test("CSS: Badge rund, wächst mit der Zahl, Hintergrund aus SF-8-Akzent statt A
   assert.match(b, /white-space:\s*nowrap/);
   assert.doesNotMatch(b, /(?<![-\w])width:|overflow:\s*hidden/, "keine feste Breite, nichts abgeschnitten");
   assert.match(b, /flex-shrink:\s*0/, "Badge wird von langem Namen nicht gequetscht");
+});
+
+// SF-14.2 (#66): Karten in festen Orga-Reihen ICO, MITSM, BPM, danach Zusatz-Orgas in Erstauftritts-Reihenfolge.
+const okCard = (repo: string) => ({ repo, status: "ok" as const, prs: [] });
+const rowSummary = (cards: Parameters<typeof orgaRows>[0]) =>
+  orgaRows(cards).map((r) => [r.key, r.heading, r.cards.map((c) => c.repo)]);
+
+test("orgaRows: feste Reihen ico, mitsm, bpm in dieser Reihenfolge, leere Reihe bleibt erhalten (AK-7, EC-1)", () => {
+  assert.deepEqual(ORGA_ROWS, ["ico", "mitsm", "bpm"]);
+  assert.deepEqual(rowSummary([
+    okCard("BPMspaceUG/bpm-software-factory"),
+    okCard("International-Certification-Org/ico-web"),
+    okCard("BPMspaceUG/taildash"),
+  ]), [
+    ["ico", "ICO", ["International-Certification-Org/ico-web"]],
+    ["mitsm", "MITSM", []],
+    ["bpm", "BPM", ["BPMspaceUG/bpm-software-factory", "BPMspaceUG/taildash"]],
+  ]);
+  assert.deepEqual(rowSummary([]), [["ico", "ICO", []], ["mitsm", "MITSM", []], ["bpm", "BPM", []]]);
+});
+
+test("orgaRows: Zusatz-Orgas als eigene Reihen nach den dreien, in Erstauftritts-Reihenfolge; Repo ohne „/“ eigene Reihe (AK-8, EC-3)", () => {
+  assert.deepEqual(rowSummary([
+    okCard("zeta/a"),
+    okCard("BPMspaceUG/x"),
+    okCard("lonely"),
+    okCard("acme/b"),
+    okCard("zeta/c"),
+  ]), [
+    ["ico", "ICO", []],
+    ["mitsm", "MITSM", []],
+    ["bpm", "BPM", ["BPMspaceUG/x"]],
+    ["zeta", "zeta", ["zeta/a", "zeta/c"]],
+    ["lonely", "lonely", ["lonely"]],
+    ["acme", "acme", ["acme/b"]],
+  ]);
+});
+
+test("orgaRows: Karten-Objekte unverändert durchgereicht, Eingabe nicht verändert", () => {
+  const cards = [okCard("acme/b"), okCard("BPMspaceUG/x")];
+  const rows = orgaRows(cards);
+  assert.equal(rows.find((r) => r.key === "acme")?.cards[0], cards[0]);
+  assert.deepEqual(cards.map((c) => c.repo), ["acme/b", "BPMspaceUG/x"]);
+});
+
+const orgaRowHtml = (html: string, key: string) =>
+  html.match(new RegExp(`<section class="orga-row" data-orga="${key}">[\\s\\S]*?</section>`))?.[0] ?? "";
+
+test("Seite: Karten stehen in Reihen ICO, MITSM, BPM mit eigener Überschrift, Zusatz-Orga danach (AK-7, AK-8)", () => {
+  const html = page({ prCards: [okCard("BPMspaceUG/a"), okCard("acme/shop"), okCard("International-Certification-Org/b"), okCard("BPMspaceUG/c")] });
+  const order = [...html.matchAll(/<section class="orga-row" data-orga="([^"]*)">\n<h3 class="orga-heading">([^<]*)<\/h3>/g)].map((m) => [m[1], m[2]]);
+  assert.deepEqual(order, [["ico", "ICO"], ["mitsm", "MITSM"], ["bpm", "BPM"], ["acme", "acme"]]);
+  const repos = (key: string) => [...orgaRowHtml(html, key).matchAll(/data-repo="([^"]*)"/g)].map((m) => m[1]);
+  assert.deepEqual(repos("bpm"), ["BPMspaceUG/a", "BPMspaceUG/c"]);
+  assert.deepEqual(repos("ico"), ["International-Certification-Org/b"]);
+  assert.deepEqual(repos("acme"), ["acme/shop"]);
+  assert.match(orgaRowHtml(html, "bpm"), /<div class="pr-cards">/, "Karten-Raster pro Reihe");
+});
+
+test("Seite: Orga ohne Repo zeigt Überschrift und „Noch keine Repos“ (DE/EN) (EC-1)", () => {
+  const de = orgaRowHtml(page({ prCards: [okCard("BPMspaceUG/a")] }), "mitsm");
+  assert.match(de, /<h3 class="orga-heading">MITSM<\/h3>\n<p class="empty">Noch keine Repos\.<\/p>/);
+  assert.doesNotMatch(de, /pr-card/);
+  const en = renderStatusPage({ jobs: [], board: null, updatedAt: NOW, stale: false, recent: [], prCards: [] }, { lang: "en" });
+  assert.match(orgaRowHtml(en, "ico"), /<p class="empty">No repos yet\.<\/p>/);
+});
+
+test("Seite: ohne prCards kein PR-Abschnitt und keine Orga-Reihen", () => {
+  const html = bodyOf(page());
+  assert.doesNotMatch(html, /class="orga-row"/);
+  assert.doesNotMatch(html, /Offene Pull Requests/);
 });

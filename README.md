@@ -138,6 +138,7 @@ Die Factory startet die **unveränderte, offizielle Claude Code CLI** auf deinem
 ## Sicherheit und Grenzen (Version 0.1)
 
 - Jeder Lauf hat einen eigenen Container mit Speicher- und Prozesslimit. Standard: zwei Agent-Läufe gleichzeitig (`maxParallel: 2`), passend zu 8 GB RAM.
+- CPU-Grenze pro Agent-Container mit `containerCpus` (z. B. `1.5`, entspricht `docker --cpus`). Ohne Angabe gilt keine CPU-Grenze (wie bisher), die Beispiel-Config setzt `1`. Läuft auf dem Rechner auch ein self-hosted GitHub Actions Runner, wähle die Werte so, dass `maxParallel × containerCpus` und `maxParallel × containerMemory` zusammen mit dem Bedarf eines CI-Jobs unter den CPUs und dem Speicher des Rechners bleiben (z. B. 4 CPUs, 8 GB: `maxParallel: 2`, `containerCpus: 1.5`, `containerMemory: "3g"` lässt 1 CPU und 2 GB für CI).
 - Antworten und Änderungswünsche nimmt die Factory nur von dir an (plus `allowedUsers`). Fremde Kommentare sieht der Agent nicht.
 - Ein Bau zählt nur, wenn `factory-verify` auf genau dem gepushten Commit grün ist und die Spec unverändert bleibt. Besteht die Abnahme nach zwei Runden nicht, landet der PR mit „Abnahme nicht bestanden“ bei dir, nie als bestanden.
 - Vorschauen laufen ohne Zugangsdaten, mit Passwort und mit Domain über HTTPS.

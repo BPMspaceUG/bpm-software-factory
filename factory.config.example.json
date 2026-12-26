@@ -12,6 +12,8 @@
   "_statusHost": "statusHost muss im Tailnet eindeutig sein. Der Standard bpm-software-factory gilt nur für den Einzelbetrieb, jede weitere Factory-Instanz braucht einen eigenen Wert, z. B. bpm-software-factory-2.",
   "jobTimeoutMinutes": 90,
   "containerMemory": "3g",
+  "containerCpus": 1,
+  "_containerCpus": "CPU-Grenze pro Agent-Container (docker --cpus). Lässt Reserve für CI-Jobs auf dem self-hosted Runner. Weglassen = keine Grenze (Standard, wie bisher). Ungültige Werte (leer, negativ, keine Zahl) werden mit Log-Eintrag ignoriert.",
   "allowedUsers": [],
   "preview": {
     "host": "AUTO",

@@ -27,6 +27,9 @@ export type Config = {
   image: string;
   dataDir: string;
   containerMemory: string;
+  /** CPU-Grenze pro Agent-Container (docker --cpus, z. B. 1.5). Lässt Reserve für CI-Jobs auf einem self-hosted Runner.
+   *  Standard: keine Grenze (wie bisher). Ungültige Werte werden mit Log-Eintrag ignoriert. */
+  containerCpus?: number;
   /** Wie oft die Abnahme zurück in die Entwicklung geben darf. Danach entscheidet der Mensch. */
   maxReworks: number;
   /** GitHub-Nutzer, deren Kommentare die Factory als Antwort oder Änderungswunsch annimmt (zusätzlich zum eigenen Login) */
@@ -84,6 +87,14 @@ function log(event: string, data: Record<string, unknown> = {}) {
 
 export function loadConfig(path = CONFIG_PATH): Config {
   const c = JSON.parse(readFileSync(path, "utf8"));
+  if ("containerCpus" in c) {
+    const cpus = typeof c.containerCpus === "number" || (typeof c.containerCpus === "string" && c.containerCpus.trim()) ? Number(c.containerCpus) : NaN;
+    if (Number.isFinite(cpus) && cpus > 0) c.containerCpus = cpus;
+    else {
+      log("config:invalid", { key: "containerCpus", value: c.containerCpus, hint: "Positive Zahl erwartet, z. B. 1.5. Agent-Container laufen ohne CPU-Grenze." });
+      delete c.containerCpus;
+    }
+  }
   return {
     label: "factory", maxParallel: 2, model: "opus", workflow: "starter-kit", pollSeconds: 60,
     jobTimeoutMinutes: 90, image: "software-factory-job:latest", dataDir: "/var/lib/software-factory",
@@ -302,7 +313,8 @@ async function syncBoard(cfg: Config, url: string, status: string, step?: string
 const containerName = (repo: string, n: number) => `sf-${repo.replace(/[^a-zA-Z0-9]+/g, "-").toLowerCase()}-${n}`;
 const jobDir = (cfg: Config, repo: string, n: number) => join(cfg.dataDir, "jobs", `${repo.replace("/", "__")}__${n}`);
 const scenarioDir = (cfg: Config, repo: string, n: number) => join(cfg.dataDir, "scenarios", `${repo.replace("/", "__")}__${n}`);
-const agentLimits = (cfg: Config) => ["--memory", cfg.containerMemory, "--memory-swap", cfg.containerMemory, "--pids-limit", "4096", "--shm-size", "1g"];
+const agentLimits = (cfg: Config) => ["--memory", cfg.containerMemory, "--memory-swap", cfg.containerMemory,
+  ...(cfg.containerCpus ? ["--cpus", String(cfg.containerCpus)] : []), "--pids-limit", "4096", "--shm-size", "1g"];
 
 async function listContainers(): Promise<Container[]> {
   const names = (await docker(["ps", "-a", "--filter", "label=software-factory=1", "--format", "{{.Names}}"])).split("\n").filter(Boolean);

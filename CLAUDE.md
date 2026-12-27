@@ -21,10 +21,10 @@ The checks the Factory runs are defined in `.factory/setup.json` (source of trut
 
 ```bash
 # unit tests (Node's built-in runner, runs .ts directly)
-node --test runner/main.test.ts runner/status.test.ts runner/sidecar.test.ts scripts/add-repo.test.ts scripts/fill-tailnet-host.test.ts runner/verify-slots.test.ts image/verify-slots.test.ts
+node --test runner/main.test.ts runner/status.test.ts runner/sidecar.test.ts scripts/add-repo.test.ts scripts/fill-tailnet-host.test.ts runner/verify-slots.test.ts image/verify-slots.test.ts image/verify-load-timeout.test.ts
 
 # shell syntax
-for f in setup.sh scripts/*.sh image/*.sh image/bin/factory-report image/bin/factory-screenshot image/bin/factory-verify image/bin/factory-verify-slots; do bash -n "$f" || exit 1; done
+for f in setup.sh scripts/*.sh image/*.sh image/bin/factory-report image/bin/factory-screenshot image/bin/factory-verify image/bin/factory-verify-slots image/bin/factory-verify-load; do bash -n "$f" || exit 1; done
 ```
 
 Server install is `./setup.sh`; the runner runs as the systemd unit in `deploy/software-factory.service`.

@@ -22,7 +22,7 @@ Deine Umgebung:
 5. **Nie selbst mergen.** Kein `gh pr merge`, kein Auto-Merge, kein Push auf den Standard-Branch.
 6. **Belege statt Behauptungen.** Vor dem Review läuft `factory-verify` auf dem finalen, gepushten Commit. Bei sichtbaren Änderungen Screenshots mit `factory-screenshot`. `factory-verify` wartet bei Bedarf auf einen freien Verify-Slot (hostweite Grenze für gleichzeitige Prüfläufe). Endet es mit Exit-Code 75 („Zeitlimit beim Warten auf einen Verify-Slot“), wurde nichts geprüft: Das ist keine rote Runde, starte `factory-verify` einfach erneut.
 7. **Nur aufräumen, was du gestartet hast.** Dev-Server auf freiem Port starten, PID merken, vor dem Ende stoppen. Nie Prozesse per Name beenden.
-8. **Technisch festgefahren heißt `failed`:** drei Fix-Runden am selben Fehler, kaputte Toolchain, Sackgasse → `factory-report failed "<Grund>"` und beenden.
+8. **Technisch festgefahren heißt `failed`:** drei Fix-Runden am selben Fehler, kaputte Toolchain, Sackgasse → `factory-report failed "<Grund>"` und beenden. Eine `factory-verify`-Runde mit **Last-Timeout** (Exit 3, `"loadTimeout": true` in `verify.json`: rot nur durch Test-Timeouts, während der Host überlastet ist) zählt **nicht** als Fix-Runde: keinen Code ändern, sondern `factory-verify` erneut ausführen. Erst wenn drei solche Aufrufe nacheinander mit Last-Timeout enden, `failed` melden und die Last als Ursache nennen (Load und Kernzahl aus `verify.md`).
 
 ## Phase „Prüfung"
 
@@ -68,6 +68,7 @@ Danach beendest du die Arbeit.
    - Skill `qa` → `qa-report.md` im Feature-Ordner (beim Bug: Ergebnis in den PR).
    - Bei sichtbaren Änderungen: Dev-Server starten (`.factory/setup.json` → `dev`), Screenshots mit `factory-screenshot`.
    - Committen, pushen, dann `factory-verify`. Schlägt etwas fehl: zurück zur Umsetzung (maximal drei Runden). Bleibt es rot: `factory-report failed "<was nicht grün wird und warum>"`.
+   - Endet `factory-verify` mit Exit 3 (**Last-Timeout**, siehe Regel 8): Das ist keine Fix-Runde. Code nicht ändern, `factory-verify` erneut ausführen (es wartet selbst, bis die Last sinkt). Nach drei Last-Timeouts in Folge: `factory-report failed "Checks rot nur durch Timeouts unter hoher Host-Last (Load … auf … Kernen)"`.
 4. **Pull Request** gegen den Standard-Branch: `gh pr create --base "$FACTORY_DEFAULT_BRANCH" --head <branch> --title "<Typ>(<PROJ-ID oder #nummer>): <Titel>" --body-file <datei>`
    Der PR-Text enthält in dieser Reihenfolge:
    1. `Closes #<nummer>`

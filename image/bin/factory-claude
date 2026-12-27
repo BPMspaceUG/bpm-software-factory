@@ -11,7 +11,7 @@
 # Das Limit selbst bleibt an (CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS wird nicht auf 0 gesetzt).
 #
 # Jeder erkannte Stopp wird in $FACTORY_WORK/subagent-stop.json festgehalten (für spätere Schritte desselben Jobs
-# und den Runner): {subagent, ticket, message, killed, grace_seconds, step, at}. ticket = Nummer aus dem Namen
+# und den Runner): {subagent, ticket, message, killed, grace_seconds, step, cause, at}. ticket = Nummer aus dem Namen
 # des Sub-Agents ("Implement ticket #93" → 93) oder null; step = $FACTORY_STEP (z. B. implement-spec).
 #
 # Exit-Code: der von Claude Code; 75, wenn factory-claude den hängenden Aufruf nach dem Stopp selbst beendet hat.
@@ -53,12 +53,17 @@ stop_message() {
 }
 
 record_stop() { # <meldung> <killed>
-  local name ticket
+  local name ticket cause
   name=$(printf '%s' "$1" | sed -n 's/.*subagents\{0,1\} "\([^"]*\)".*/\1/p')
   ticket=$(printf '%s' "$name" | grep -oE '#[0-9]+' | head -n 1 | tr -d '#')
+  # Woran hing der Sub-Agent? Offene Aufrufe aus der stream-json-Ausgabe dieses Aufrufs (factory-stuck-call.mjs),
+  # als cause = {calls: [{tool, command, background}], text} – gekürzt und geschwärzt, z. B. für einen Info-Kommentar.
+  cause=$(tail -c +$((OUT_START + 1)) "$OUT" 2>/dev/null | node "$(dirname "$0")/factory-stuck-call.mjs" - "$name" 2>/dev/null)
+  jq -e 'type == "object"' <<<"$cause" >/dev/null 2>&1 || cause=null
   jq -n --arg m "$1" --arg n "$name" --arg t "$ticket" --argjson k "$2" --argjson g "$GRACE" --arg s "${FACTORY_STEP:-}" \
+    --argjson c "$cause" \
     '{subagent: (if $n == "" then null else $n end), ticket: (if $t == "" then null else ($t | tonumber) end),
-      message: $m, killed: $k, grace_seconds: $g, step: (if $s == "" then null else $s end), at: (now | todate)}' > "$STOP_FILE"
+      message: $m, killed: $k, grace_seconds: $g, step: (if $s == "" then null else $s end), cause: $c, at: (now | todate)}' > "$STOP_FILE"
 }
 
 MSG=""; SEEN_AT=0; KILLED=false

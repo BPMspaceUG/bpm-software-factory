@@ -66,6 +66,21 @@ test("Stopp-Meldung im stream-json (stdout) ohne Ticketnummer wird ebenfalls erk
   assert.equal(r.stop.ticket, null);
 });
 
+test("Stopp: hält fest, woran der Sub-Agent hing (offene Aufrufe aus der stream-json-Ausgabe dieses Aufrufs)", () => {
+  const fixture = join(import.meta.dirname, "fixtures", "subagent-stuck.jsonl");
+  const r = runFake(`cat '${fixture}'\necho '${STOP}' >&2\nsleep 60`);
+  assert.equal(r.code, 75);
+  assert.deepEqual(r.stop.cause.calls.map((c: any) => c.background), [false, true]);
+  assert.match(r.stop.cause.calls[1].command, /npm run dev/);
+  assert.match(r.stop.cause.text, /^Der Sub-Agent „Implement ticket #93“ hing zuletzt an: `npx vitest/);
+});
+
+test("Stopp ohne erkennbare Aufrufe: cause sagt, dass der Grund nicht feststellbar ist", () => {
+  const r = runFake(`echo '${STOP}' >&2\nexit 0`);
+  assert.deepEqual(r.stop.cause.calls, []);
+  assert.equal(r.stop.cause.text, "Woran der Sub-Agent „Implement ticket #93“ hing, ließ sich aus der Ausgabe nicht feststellen.");
+});
+
 test("Meldung im Text, den der Agent liest (z. B. ein Issue), löst keinen Abbruch aus", () => {
   const line = JSON.stringify({ type: "user", message: { content: [{ type: "tool_result", content: "Letzte Ausgabe: " + STOP }] } });
   const r = runFake(`echo '${line}'\nsleep 2\nexit 0`);

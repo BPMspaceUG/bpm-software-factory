@@ -394,6 +394,22 @@ test("Vom Job beendeter Aufruf nach Sub-Agent-Stopp: Fehlerkommentar nennt den S
   assert.ok(!r.failedComment.includes("Tickets zerlegt"));
 });
 
+test("Fehlerkommentar nach Sub-Agent-Stopp nennt hervorgehoben den Befehl, an dem der Sub-Agent hing, geschwärzt (#86)", async () => {
+  const stream = readFileSync(join(import.meta.dirname, "..", "image", "fixtures", "subagent-stuck.jsonl"), "utf8");
+  const stop = JSON.stringify({ subagent: "Implement ticket #93", ticket: 93, message: "stopping them", killed: true, grace_seconds: 120 });
+  const r = await finishRun("build", { "status.json": '{"status":"working"}', "subagent-stop.json": stop, "claude.jsonl": stream }, 75);
+  assert.match(r.failedComment, /\*\*Woran er hing:\*\* Der Sub-Agent „Implement ticket #93“ hing zuletzt an: `npx vitest --watch /);
+  assert.ok(r.failedComment.includes("`PORT=5173 GH_TOKEN=[entfernt] npm run dev` (Bash, im Hintergrund gestartet)"), r.failedComment);
+  assert.ok(!r.failedComment.includes("ghp_"));
+  assert.ok(r.failedComment.indexOf("Woran er hing") < r.failedComment.indexOf("Letzte Ausgabe"));
+});
+
+test("Fehlerkommentar nach Sub-Agent-Stopp ohne erkennbaren Befehl sagt das und nennt den Sub-Agent (#86)", async () => {
+  const stop = JSON.stringify({ subagent: "Implement ticket #93", ticket: 93, message: "stopping them", killed: true });
+  const r = await finishRun("build", { "status.json": '{"status":"working"}', "subagent-stop.json": stop, "claude.jsonl": result() }, 75);
+  assert.ok(r.failedComment.includes("**Woran er hing:** Woran der Sub-Agent „Implement ticket #93“ hing, ließ sich aus der Ausgabe nicht feststellen."), r.failedComment);
+});
+
 test("Festgehaltener Stopp, nach dem sich Claude Code selbst beendet hat, ändert die Auswertung nicht", async () => {
   const verify = JSON.stringify({ sha: headSha, ok: true, results: [{ name: "lint", exit: 0 }] });
   const stop = JSON.stringify({ subagent: "Implement ticket #93", ticket: 93, message: "x", killed: false });

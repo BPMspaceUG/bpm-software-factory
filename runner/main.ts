@@ -14,6 +14,8 @@ import {
   boardUrl, createJobSource, createOwnerType, createPrSource, createRunnerSource, fetchOrgRunner, RUNNER_FETCH_TIMEOUT_MS, fetchOpenPrs, inspectFactoryContainers, PR_FETCH_TIMEOUT_MS, METRICS_TAIL_BYTES, readBuildInfo, readDevLinks, readTail, recentRuns, renderStatusPage, type SelfHostedRunnerConfig, startStatusServer, STATUS_DOCKER_TIMEOUT_MS, statusPort,
 } from "./status.ts";
 import { createSidecar } from "./sidecar.ts";
+// Auswertung der stream-json-Ausgabe nach einem Sub-Agent-Stopp; liegt im Job-Image, weil auch factory-claude sie nutzt
+import { stuckCalls, stuckCauseText } from "../image/bin/factory-stuck-call.mjs";
 
 export type Config = {
   repos: string[];
@@ -461,7 +463,11 @@ async function checkBuild(repo: string, issue: number, dir: string, prUrl?: stri
 }
 
 /** Von factory-claude festgehaltener Stopp eines Hintergrund-Sub-Agents (`subagent-stop.json` im Job-Ordner). */
-export type SubagentStop = { subagent?: string | null; ticket?: number | null; message?: string; killed?: boolean; grace_seconds?: number; step?: string | null };
+export type SubagentStop = {
+  subagent?: string | null; ticket?: number | null; message?: string; killed?: boolean; grace_seconds?: number; step?: string | null;
+  /** Von factory-claude zum Zeitpunkt des Stopps ermittelt (factory-stuck-call.mjs) */
+  cause?: { calls?: { tool?: unknown; command?: unknown; background?: unknown }[]; text?: string } | null;
+};
 
 /** Grund für den Fehlerkommentar, wenn der Job einen nach der Stopp-Meldung hängenden Claude-Aufruf beendet hat. */
 export function subagentStopProblem(stop: SubagentStop): string {
@@ -469,6 +475,18 @@ export function subagentStopProblem(stop: SubagentStop): string {
   const grace = stop.grace_seconds ? ` ${stop.grace_seconds} Sekunden` : "";
   return `${who} lief nach dem letzten Turn im Hintergrund weiter und wurde von Claude Code nach 10 Minuten gestoppt. ` +
     `Danach hat sich der Claude-Aufruf nicht beendet, der Job hat ihn nach${grace} Wartezeit abgebrochen.`;
+}
+
+/** Woran der gestoppte Sub-Agent hing (#86): offene Aufrufe aus der stream-json-Ausgabe des Jobs (`stream`, claude.jsonl).
+ *  Findet der Runner dort nichts (z. B. Anfang der Datei abgeschnitten), nimmt er die von factory-claude festgehaltenen
+ *  Aufrufe. Ergebnis ist ein Satz für den Fehlerkommentar, noch ungeschwärzt. */
+export function subagentStopCause(stop: SubagentStop, stream: string): string {
+  let calls = stuckCalls(stream, stop.subagent);
+  if (!calls.length && Array.isArray(stop.cause?.calls)) {
+    calls = stop.cause.calls.filter((c) => c && typeof c.command === "string")
+      .map((c) => ({ tool: String(c.tool ?? "?"), command: String(c.command), background: c.background === true }));
+  }
+  return stuckCauseText(stop.subagent, calls);
 }
 
 /** Wertet einen beendeten Container aus und räumt ihn weg. `reason` = Grund, warum der Runner ihn beendet hat. */
@@ -488,6 +506,7 @@ async function finish(cfg: Config, c: Container, reason?: string) {
   const stop: SubagentStop | null = readJobJson(join(dir, "subagent-stop.json"), 20_000);
   const stopped = !reason && c.exitCode !== 0 && stop?.killed === true;
   let problem = reason ?? (stopped ? redact(subagentStopProblem(stop)) : null);
+  const cause = stopped ? redact(subagentStopCause(stop, tail)).replace(/\n/g, " ") : null;
   if (!problem && !(status.status && endStates[c.phase].includes(status.status))) problem = "Der Lauf hat kein Ergebnis gemeldet.";
   if (!problem && (c.exitCode !== 0 || result.is_error)) problem = `Claude Code wurde mit einem Fehler beendet (Exit-Code ${c.exitCode}).`;
   if (!problem && c.phase === "build" && status.status === "accepting") problem = await checkBuild(c.repo, c.issue, dir, status.pr);
@@ -530,6 +549,7 @@ async function finish(cfg: Config, c: Container, reason?: string) {
     await syncBoard(cfg, issue.url, "failed");
     await comment(c.repo, c.issue, `failed:${c.phase}`,
       `### ⚠️ Der Lauf wurde ohne gültiges Ergebnis beendet\n\n**Grund:** ${problem}\n\n` +
+      (cause ? `**Woran er hing:** ${cause}\n\n` : "") +
       (detail ? "Letzte Ausgabe:\n```\n" + detail + "\n```\n\n" : "") +
       `_Schreib einen Kommentar mit einem Hinweis, dann versucht die Factory es erneut._`);
   }

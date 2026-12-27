@@ -465,6 +465,8 @@ async function checkBuild(repo: string, issue: number, dir: string, prUrl?: stri
 /** Von factory-claude festgehaltener Stopp eines Hintergrund-Sub-Agents (`subagent-stop.json` im Job-Ordner). */
 export type SubagentStop = {
   subagent?: string | null; ticket?: number | null; message?: string; killed?: boolean; grace_seconds?: number; step?: string | null;
+  /** Claude Code hat sich nach der Meldung selbst beendet (killed: false): dessen Exit-Code */
+  exit?: number;
   /** Von factory-claude zum Zeitpunkt des Stopps ermittelt (factory-stuck-call.mjs) */
   cause?: { calls?: { tool?: unknown; command?: unknown; background?: unknown }[]; text?: string } | null;
   /** Von factory-subagent-stop: Ergebnis der Übernahme (red = Checks rot, failed = Namen der roten Checks) */
@@ -477,12 +479,15 @@ export type SubagentStop = {
   retry_exit?: number;
 };
 
-/** Grund für den Fehlerkommentar, wenn der Job einen nach der Stopp-Meldung hängenden Claude-Aufruf beendet hat. */
+/** Grund für den Fehlerkommentar, wenn ein Claude-Aufruf nach der Stopp-Meldung ohne Erfolg endete: vom Job beendet
+ *  (hing weiter, killed: true) oder von Claude Code selbst (killed: false, z. B. mit Fehler). */
 export function subagentStopProblem(stop: SubagentStop): string {
   const who = stop.subagent ? `Der Sub-Agent „${stop.subagent}“${stop.ticket ? ` (Ticket #${stop.ticket})` : ""}` : "Ein Sub-Agent";
   const grace = stop.grace_seconds ? ` ${stop.grace_seconds} Sekunden` : "";
-  const text = `${who} lief nach dem letzten Turn im Hintergrund weiter und wurde von Claude Code nach 10 Minuten gestoppt. ` +
-    `Danach hat sich der Claude-Aufruf nicht beendet, der Job hat ihn nach${grace} Wartezeit abgebrochen.`;
+  const after = stop.killed === true
+    ? `Danach hat sich der Claude-Aufruf nicht beendet, der Job hat ihn nach${grace} Wartezeit abgebrochen.`
+    : `Danach hat sich der Claude-Aufruf selbst beendet${typeof stop.exit === "number" && stop.exit !== 0 ? ` (Exit-Code ${stop.exit})` : ""}, ohne dass der Schritt fertig war.`;
+  const text = `${who} lief nach dem letzten Turn im Hintergrund weiter und wurde von Claude Code nach 10 Minuten gestoppt. ${after}`;
   if (!stop.retried) return text;
   // Gescheiterter einmaliger Neuversuch eines Tickets mit roten Checks (factory-implement-spec, #85)
   const failed = Array.isArray(stop.salvage?.failed) ? stop.salvage.failed.map((n) => "`" + String(n).replace(/`/g, "'") + "`").join(", ") : "";
@@ -525,9 +530,10 @@ async function finish(cfg: Config, c: Container, reason?: string) {
     build: ["accepting", "question", "failed"],
     accept: ["review", "working", "question", "failed"], // working = Rückgabe an die Entwicklung
   };
-  // Hängender Aufruf nach Sub-Agent-Stopp, vom Job selbst beendet (factory-claude, Exit-Code 75)
+  // Claude-Aufruf nach Sub-Agent-Stopp ohne Erfolg beendet (factory-claude bzw. factory-implement-spec, Exit-Code 75):
+  // vom Job beendet, weil er hing (killed: true), oder von Claude Code selbst
   const stop: SubagentStop | null = readJobJson(join(dir, "subagent-stop.json"), 20_000);
-  const stopped = !reason && c.exitCode !== 0 && stop?.killed === true;
+  const stopped = !reason && c.exitCode !== 0 && !!stop && (stop.killed === true || c.exitCode === 75 || typeof stop.retry_exit === "number");
   let problem = reason ?? (stopped ? redact(subagentStopProblem(stop)) : null);
   const cause = stopped ? redact(subagentStopCause(stop, tail)).replace(/\n/g, " ") : null;
   if (!problem && !(status.status && endStates[c.phase].includes(status.status))) problem = "Der Lauf hat kein Ergebnis gemeldet.";

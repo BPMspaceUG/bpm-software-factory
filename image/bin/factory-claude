@@ -14,7 +14,11 @@
 # und den Runner): {subagent, ticket, message, killed, grace_seconds, step, cause, at}. ticket = Nummer aus dem Namen
 # des Sub-Agents ("Implement ticket #93" → 93) oder null; step = $FACTORY_STEP (z. B. implement-spec).
 #
-# Exit-Code: der von Claude Code; 75, wenn factory-claude den hängenden Aufruf nach dem Stopp selbst beendet hat.
+# Beendet sich Claude Code nach der Meldung selbst, bekommt die Akte zusätzlich exit = dessen Exit-Code (killed: false).
+#
+# Exit-Code: der von Claude Code; 75 (STOP_EXIT), wenn nach einer Stopp-Meldung kein Erfolg folgt: factory-claude hat
+# den hängenden Aufruf selbst beendet, oder Claude Code hat sich danach mit einem Fehler beendet. Endet Claude Code
+# nach der Meldung mit 0, bleibt es bei 0 (die Akte steht trotzdem da, z. B. für factory-implement-spec).
 set -uo pipefail
 
 PROMPT="${1:?Prompt fehlt}"
@@ -83,7 +87,12 @@ while kill -0 "$PID" 2>/dev/null; do
 done
 wait "$PID"; CODE=$?
 
-# Meldung kurz vor dem Ende ausgegeben und danach selbst beendet: festhalten, sonst nichts ändern
+# Meldung kurz vor dem Ende ausgegeben und danach selbst beendet: auch festhalten
 [ -z "$MSG" ] && MSG=$(stop_message) && [ -n "$MSG" ] && record_stop "$MSG" false
 if [ "$KILLED" = true ]; then record_stop "$MSG" true; exit $STOP_EXIT; fi
+if [ -n "$MSG" ]; then
+  # Claude Code hat sich nach der Stopp-Meldung selbst beendet: Exit-Code festhalten; ein Fehler zählt als Stopp
+  jq --argjson c "$CODE" '.exit = $c' "$STOP_FILE" > "$STOP_FILE.tmp" && mv "$STOP_FILE.tmp" "$STOP_FILE"
+  if [ "$CODE" -ne 0 ]; then echo "[factory] Claude Code hat sich nach der Stopp-Meldung mit Exit-Code $CODE beendet" >> "$ERR"; exit $STOP_EXIT; fi
+fi
 exit $CODE

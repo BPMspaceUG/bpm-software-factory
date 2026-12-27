@@ -55,7 +55,16 @@ test("Stopp-Meldung, danach beendet sich Claude Code selbst: Exit-Code bleibt, S
   assert.equal(r.code, 0);
   assert.equal(r.stop.subagent, "Implement ticket #93");
   assert.equal(r.stop.killed, false);
+  assert.equal(r.stop.exit, 0);
   assert.equal(r.stop.step, "implement-spec");
+});
+
+test("Stopp-Meldung, danach beendet sich Claude Code selbst mit Fehler: Exit 75, Stopp mit dessen Exit-Code festgehalten", () => {
+  const r = runFake(`echo '${STOP}' >&2\nexit 1`);
+  assert.equal(r.code, 75);
+  assert.equal(r.stop.subagent, "Implement ticket #93");
+  assert.equal(r.stop.killed, false);
+  assert.equal(r.stop.exit, 1);
 });
 
 test("Stopp-Meldung im stream-json (stdout) ohne Ticketnummer wird ebenfalls erkannt", () => {

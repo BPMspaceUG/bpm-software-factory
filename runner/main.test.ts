@@ -451,7 +451,33 @@ test("Fehlerkommentar nach Sub-Agent-Stopp ohne Neuversuch erwähnt keinen Neuve
   assert.ok(!r.failedComment.includes("neu versucht"), r.failedComment);
 });
 
-test("Festgehaltener Stopp, nach dem sich Claude Code selbst beendet hat, ändert die Auswertung nicht", async () => {
+test("Stopp, nach dem sich Claude Code selbst mit Fehler beendet hat (Exit 75): Fehlerkommentar nennt Sub-Agent und Ticket, nicht den Abbruch durch den Job", async () => {
+  const stop = JSON.stringify({ subagent: "Implement ticket #93", ticket: 93, message: "stopping them", killed: false, exit: 1, grace_seconds: 120 });
+  const r = await finishRun("build", { "status.json": '{"status":"working"}', "subagent-stop.json": stop, "claude.jsonl": result() }, 75);
+  assert.equal(r.metric.status, "failed");
+  assert.ok(r.failedComment.includes('Sub-Agent „Implement ticket #93“ (Ticket #93)'), r.failedComment);
+  assert.ok(r.failedComment.includes("selbst beendet (Exit-Code 1)"), r.failedComment);
+  assert.ok(r.failedComment.includes("**Woran er hing:**"), r.failedComment);
+  assert.ok(!r.failedComment.includes("abgebrochen"), r.failedComment);
+  assert.ok(!r.failedComment.includes("Claude Code wurde mit einem Fehler beendet"), r.failedComment);
+});
+
+test("Roter Stopp mit Selbstbeendigung, Neuversuch scheitert ohne Stopp: Fehlerkommentar nennt Sub-Agent und Neuversuch", async () => {
+  const stop = JSON.stringify({ subagent: "Implement ticket #93", ticket: 93, message: "stopping them", killed: false, exit: 0,
+    salvage: { result: "red", sha: null, failed: ["test"] }, retried: true, retried_ticket: 93, retry_exit: 3 });
+  const r = await finishRun("build", { "status.json": '{"status":"working"}', "subagent-stop.json": stop, "claude.jsonl": result() }, 3);
+  assert.ok(r.failedComment.includes('Sub-Agent „Implement ticket #93“ (Ticket #93)'), r.failedComment);
+  assert.ok(r.failedComment.includes("Ticket #93 wurde einmal neu versucht"), r.failedComment);
+  assert.ok(r.failedComment.includes("selbst beendet, ohne dass"), r.failedComment);
+});
+
+test("Stopp-Akte mit killed: false bei einem anderen Fehler (kein Exit 75) ändert die Auswertung nicht", async () => {
+  const stop = JSON.stringify({ subagent: "Implement ticket #93", ticket: 93, message: "x", killed: false, exit: 0 });
+  const r = await finishRun("build", { "status.json": '{"status":"working"}', "subagent-stop.json": stop, "claude.jsonl": result() }, 1);
+  assert.ok(!r.failedComment.includes("Implement ticket #93"), r.failedComment);
+});
+
+test("Festgehaltener Stopp, nach dem sich Claude Code selbst erfolgreich beendet hat, ändert die Auswertung nicht", async () => {
   const verify = JSON.stringify({ sha: headSha, ok: true, results: [{ name: "lint", exit: 0 }] });
   const stop = JSON.stringify({ subagent: "Implement ticket #93", ticket: 93, message: "x", killed: false });
   const r = await finishRun("build", { "status.json": '{"status":"accepting","pr":"https://x/pull/1"}', "verify.json": verify,

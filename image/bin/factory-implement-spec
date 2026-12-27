@@ -3,7 +3,9 @@
 #
 #   factory-implement-spec "<prompt>"      (braucht wie factory-claude FACTORY_PLAYBOOK, MODEL; dazu REPO, ISSUE, BRANCH)
 #
-# Hängt der Aufruf nach dem Stopp eines Ticket-Sub-Agents (factory-claude endet mit 75), übernimmt
+# Endet ein Aufruf nach dem Stopp eines Ticket-Sub-Agents (factory-claude endet mit 75: hängender Aufruf beendet
+# oder Claude Code mit Fehler beendet; oder Claude Code endet mit 0, hat in diesem Aufruf aber einen Stopp
+# festgehalten, so wie bei ico-edums-testing#83), übernimmt
 # factory-subagent-stop den Stand dieses Tickets, wenn die Checks grün sind (#84). Danach startet ein frischer
 # /implement-spec-Aufruf mit demselben Prompt und einem Hinweis, dass das Ticket erledigt ist; er macht mit den
 # übrigen offenen Tickets weiter. Höchstens FACTORY_MAX_SUBAGENT_STOPS (Standard 10) solche Stopps pro Lauf.
@@ -18,7 +20,9 @@
 #   - ohne Stopp gescheitert: die rote Stopp-Akte von Ticket #N kommt zurück, mit retry_exit = Exit-Code des Neuversuchs.
 # Ein roter Stopp eines anderen Tickets während des Neuversuchs zählt als erster Stopp dieses Tickets.
 #
-# Nicht zuzuordnender Stopp (factory-subagent-stop Exit 2): Exit 75 wie bisher, subagent-stop.json bleibt für den Runner.
+# Nicht zuzuordnender Stopp (factory-subagent-stop Exit 2): Exit 75, subagent-stop.json bleibt für den Runner.
+# Ausnahme: Claude Code hat sich nach dem Stopp eines Sub-Agents ohne Ticketnummer selbst mit 0 beendet; dann zählt
+# der Aufruf als erfolgreich (Exit 0) wie ohne Stopp.
 #
 # Exit-Code: der des letzten Claude-Aufrufs (75 = hängender Aufruf nach Sub-Agent-Stopp, nicht übernommen).
 set -uo pipefail
@@ -34,17 +38,32 @@ declare -A RETRIED=() # Tickets, die in diesem Lauf schon einmal neu versucht wu
 RETRYING=""           # Ticket, dessen Neuversuch der letzte Claude-Aufruf war
 RED_STOP=""           # dessen rote Stopp-Akte, falls der Neuversuch ohne Stopp scheitert
 
+SELF_ENDED=0          # 1 = der letzte Aufruf endete mit 0, hatte aber einen Stopp (als 75 behandelt)
+
+# Ein factory-claude-Aufruf; setzt CODE. Hat er einen Stopp festgehalten und endete trotzdem mit 0 (Claude Code hat sich
+# nach der Meldung selbst beendet), zählt er wie ein Stopp (75): Ob Claude Code danach hängt oder nicht, macht keinen
+# Unterschied. Neu heißt: subagent-stop.json ist nach dem Aufruf anders als davor (z. B. Akte aus /to-tickets).
+stop_sig() { cksum < "$STOP_FILE" 2>/dev/null; }
+claude_call() {
+  local before; before=$(stop_sig)
+  factory-claude "$1"; CODE=$?; SELF_ENDED=0
+  if [ $CODE -eq 0 ] && [ -f "$STOP_FILE" ] && [ "$(stop_sig)" != "$before" ]; then
+    echo "[factory] Claude Code hat sich nach der Stopp-Meldung selbst beendet, der Stopp wird behandelt" >&2
+    CODE=$STOP_EXIT; SELF_ENDED=1
+  fi
+}
+
 # Frischer /implement-spec-Aufruf mit demselben Prompt und einem Hinweis der Factory
 call_with_hint() {
-  factory-claude "$PROMPT
+  claude_call "$PROMPT
 
-Hinweis der Factory: $1"; CODE=$?
+Hinweis der Factory: $1"
 }
 
 # Schritt endet mit CODE. Nach einem Neuversuch nennt die Stopp-Akte das neu versuchte Ticket (siehe oben).
 fail() {
   if [ -n "$RETRYING" ]; then
-    if [ "$(jq -r '.killed' "$STOP_FILE" 2>/dev/null)" = true ]; then
+    if [ -f "$STOP_FILE" ]; then # im Neuversuch wieder gestoppt
       jq --argjson t "$RETRYING" '.retried = true | .retried_ticket = $t' "$STOP_FILE"
     else
       jq --argjson t "$RETRYING" --argjson c "$CODE" '.retried = true | .retried_ticket = $t | .retry_exit = $c' <<<"$RED_STOP"
@@ -53,7 +72,7 @@ fail() {
   exit "$CODE"
 }
 
-factory-claude "$PROMPT"; CODE=$?
+claude_call "$PROMPT"
 HANDLED=0
 while [ $CODE -eq $STOP_EXIT ] && [ $HANDLED -lt "$MAX" ]; do
   factory-subagent-stop; SALVAGE=$?
@@ -63,6 +82,9 @@ while [ $CODE -eq $STOP_EXIT ] && [ $HANDLED -lt "$MAX" ]; do
     if [ -n "$TICKET" ] && [ -n "${RETRIED[$TICKET]:-}" ]; then
       echo "[factory] Ticket #$TICKET wurde schon einmal neu versucht, kein weiterer Versuch" >&2
       RETRYING=$TICKET; fail
+    fi
+    if [ $SALVAGE -eq 2 ] && [ $SELF_ENDED -eq 1 ] && [ -z "$TICKET" ]; then
+      echo "[factory] Sub-Agent ohne Ticketnummer gestoppt, Claude Code hat sich danach erfolgreich beendet" >&2; CODE=0; break
     fi
     [ $SALVAGE -eq 1 ] || fail
   else

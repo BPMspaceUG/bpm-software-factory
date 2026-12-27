@@ -86,6 +86,55 @@ test("Stopp + grüne Checks im Ticket-Worktree: ein Commit für das Ticket auf f
   assert.equal(r.read("verify.json"), "");
 });
 
+// Wie ico-edums-testing#83: Stopp-Meldung, danach beendet sich Claude Code selbst (kein Hänger)
+for (const exit of [0, 1]) {
+  test(`Stopp + grüne Checks, Claude Code beendet sich danach selbst mit Exit ${exit}: Commit für das Ticket, gepusht, frischer Aufruf`, () => {
+    const s = setup({ check: "test -f feature.txt", worktree: true, calls: [`echo fertig > "$WT/feature.txt"; echo '${STOP}' >&2; exit ${exit}`, "true"] });
+    const r = s.run();
+    assert.equal(r.code, 0, r.out);
+    assert.equal(r.calls, 2);
+    const log = r.origin().split("\n");
+    assert.equal(log.length, 2, log.join("\n"));
+    assert.match(log[0], /#93/);
+    assert.match(r.read("gh.comments"), /Implement ticket #93/);
+    assert.match(r.read("prompt.2"), /Ticket #93 gilt damit als umgesetzt/);
+    assert.equal(r.read("subagent-stop.json"), "");
+  });
+}
+
+test("Stopp + rote Checks, Claude Code beendet sich jedes Mal selbst mit 0: genau ein Neuversuch, dann Exit 75 mit neu versuchter Akte", () => {
+  const selfEnd = `echo '${STOP}' >&2; exit 0`;
+  const s = setup({ check: "test -f gibt-es-nicht", worktree: true, calls: [`echo x > "$WT/feature.txt"; ${selfEnd}`, selfEnd, "true"] });
+  const r = s.run();
+  assert.equal(r.code, 75, r.out);
+  assert.equal(r.calls, 2);
+  assert.match(r.read("prompt.2"), /einzige Neuversuch/);
+  assert.equal(r.origin().split("\n").length, 1);
+  const stop = JSON.parse(r.read("subagent-stop.json"));
+  assert.equal(stop.ticket, 93);
+  assert.equal(stop.killed, false);
+  assert.equal(stop.salvage.result, "red");
+  assert.equal(stop.retried, true);
+  assert.equal(stop.retried_ticket, 93);
+});
+
+test("Stopp eines Sub-Agents ohne Ticketnummer, Claude Code beendet sich danach selbst mit 0: Schritt erfolgreich, kein weiterer Aufruf", () => {
+  const other = STOP.replace("Implement ticket #93", "Aufräumen");
+  const s = setup({ check: "true", calls: [`echo '${other}' >&2; exit 0`, "true"] });
+  const r = s.run();
+  assert.equal(r.code, 0, r.out);
+  assert.equal(r.calls, 1);
+});
+
+test("Stopp-Akte aus einem früheren Schritt (z. B. /to-tickets) gilt nicht als Stopp dieses Aufrufs", () => {
+  const s = setup({ check: "true", calls: ["true", "true"] });
+  writeFileSync(join(s.work, "subagent-stop.json"), JSON.stringify({ subagent: "Implement ticket #93", ticket: 93, message: "x", killed: false, step: "to-tickets" }));
+  const r = s.run();
+  assert.equal(r.code, 0, r.out);
+  assert.equal(r.calls, 1);
+  assert.equal(r.origin().split("\n").length, 1);
+});
+
 test("Stopp + grüne Checks direkt im Integrations-Checkout: Commit für das Ticket auf factory/79, gepusht", () => {
   const s = setup({ check: "test -f feature.txt", calls: [`echo fertig > feature.txt; echo '${STOP}' >&2; sleep 60`, "true"] });
   const r = s.run();

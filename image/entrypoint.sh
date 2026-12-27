@@ -58,16 +58,18 @@ PLAYBOOK="/factory/workflows/$WORKFLOW/playbook.md"
 
 # Ein Claude-Code-Aufruf (factory-claude). Alle Aufrufe eines Laufs landen hintereinander in /work/claude.jsonl.
 # Hängt ein Aufruf nach der Stopp-Meldung für Hintergrund-Sub-Agents, beendet factory-claude ihn nach kurzer Frist,
-# hält den Sub-Agent in /work/subagent-stop.json fest und endet mit STOP_EXIT. Dann startet kein weiterer Schritt
+# hält den Sub-Agent in /work/subagent-stop.json fest und endet mit STOP_EXIT (ebenso, wenn sich Claude Code nach der
+# Meldung selbst mit einem Fehler beendet). Dann startet kein weiterer Schritt
 # (alle Schritte setzen CODE=0 voraus), der Runner meldet factory:failed und nennt den Sub-Agent.
 # Ausnahme Umsetzungsschritt (STEP_RUNNER=factory-implement-spec): ist der Stand des gestoppten Tickets grün,
-# wird er committet und /implement-spec läuft frisch weiter; nur sonst endet der Schritt mit STOP_EXIT.
+# wird er committet und /implement-spec läuft frisch weiter, auch wenn sich Claude Code nach der Meldung selbst
+# beendet hat; nur sonst endet der Schritt mit STOP_EXIT.
 STOP_EXIT=75
 export FACTORY_PLAYBOOK="$PLAYBOOK" MODEL REPO ISSUE BRANCH
 run_claude() {
   FACTORY_STEP="${STEP_NAME:-}" "${STEP_RUNNER:-factory-claude}" "$1"
   local code=$?
-  [ $code -eq $STOP_EXIT ] && log "Claude-Aufruf hing nach Sub-Agent-Stopp und wurde beendet: $(jq -r '.subagent // "?"' /work/subagent-stop.json 2>/dev/null)"
+  [ $code -eq $STOP_EXIT ] && log "Claude-Aufruf endete nach Sub-Agent-Stopp ohne Erfolg: $(jq -r '.subagent // "?"' /work/subagent-stop.json 2>/dev/null)"
   return $code
 }
 

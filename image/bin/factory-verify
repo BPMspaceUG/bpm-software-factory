@@ -4,6 +4,10 @@
 # Der Runner akzeptiert einen Bau nur, wenn verify.json grün ist und zum gepushten Commit passt.
 #
 #   factory-verify            (im Repo-Ordner aufrufen, ohne uncommittete Änderungen)
+#
+# Exit: 0 grün, 1 rot, 2 Aufruf-/Vorgabefehler, 3 rot nur durch Timeouts unter hoher Host-Last
+# ("loadTimeout": true in verify.json; zählt nicht als Fix-Runde, siehe factory-verify-load).
+# FACTORY_VERIFY_LOAD_RETRIES: so oft werden solche Runden automatisch wiederholt (Standard 2).
 set -uo pipefail
 
 WORKDIR="${FACTORY_WORK:-/work}"
@@ -24,20 +28,52 @@ if ! CHECKS=$(jq -er '.checks | select(type == "object") | to_entries | map(sele
 fi
 
 SHA=$(git rev-parse HEAD)
-RESULTS="[]"; FAILED=0
-MD="| Check | Befehl | Ergebnis |\n|---|---|---|\n"
-while IFS=$'\t' read -r NAME CMD; do
-  [ -z "$NAME" ] && continue
-  echo "▶ $NAME: $CMD"
-  OUT=$(bash -lc "$CMD" </dev/null 2>&1); CODE=$?
-  TAIL=$(printf "%s" "$OUT" | tail -n 25)
-  if [ $CODE -eq 0 ]; then echo "  ✓ bestanden"; ICON="✅"; else echo "  ✗ fehlgeschlagen (Exit $CODE)"; printf "%s\n" "$TAIL"; ICON="❌ Exit $CODE"; FAILED=1; fi
-  MD+="| $NAME | \`$CMD\` | $ICON |\n"
-  RESULTS=$(jq --arg n "$NAME" --arg c "$CMD" --argjson e $CODE --arg t "$TAIL" '. + [{name:$n, cmd:$c, exit:$e, tail:$t}]' <<<"$RESULTS")
-done <<< "$CHECKS"
+# Timeouts unter hoher Host-Last (#82): Logik in factory-verify-load, hier nur Messen und Wiederholen
+LOADHELP="$(dirname "$0")/factory-verify-load"
+RETRIES="${FACTORY_VERIFY_LOAD_RETRIES:-2}"
+
+# Ein Durchlauf aller Checks. Setzt RESULTS, FAILED, MD, ONLY_TIMEOUTS (alle Fehler sehen nach Timeout aus) und PEAK (höchste Last).
+run_checks() {
+  RESULTS="[]"; FAILED=0; ONLY_TIMEOUTS=1; PEAK=0
+  MD="| Check | Befehl | Ergebnis |\n|---|---|---|\n"
+  while IFS=$'\t' read -r NAME CMD; do
+    [ -z "$NAME" ] && continue
+    echo "▶ $NAME: $CMD"
+    OUT=$(bash -lc "$CMD" </dev/null 2>&1); CODE=$?
+    TAIL=$(printf "%s" "$OUT" | tail -n 25)
+    if [ $CODE -eq 0 ]; then echo "  ✓ bestanden"; ICON="✅"; else echo "  ✗ fehlgeschlagen (Exit $CODE)"; printf "%s\n" "$TAIL"; ICON="❌ Exit $CODE"; FAILED=1
+      printf "%s" "$OUT" | "$LOADHELP" is-timeout $CODE || ONLY_TIMEOUTS=0
+      PEAK=$(awk -v a="$PEAK" -v b="$("$LOADHELP" load)" 'BEGIN { print (b + 0 > a + 0) ? b : a }')
+    fi
+    MD+="| $NAME | \`$CMD\` | $ICON |\n"
+    RESULTS=$(jq --arg n "$NAME" --arg c "$CMD" --argjson e $CODE --arg t "$TAIL" '. + [{name:$n, cmd:$c, exit:$e, tail:$t}]' <<<"$RESULTS")
+  done <<< "$CHECKS"
+  PEAK=$(awk -v a="$PEAK" -v b="$("$LOADHELP" load)" 'BEGIN { print (b + 0 > a + 0) ? b : a }')
+}
+
+# Rot nur durch Timeouts bei Last über der Kernzahl: Last abwarten (begrenzt) und Checks wiederholen
+LOAD_TIMEOUT=0; TRY=0
+while :; do
+  run_checks
+  LOAD_TIMEOUT=0
+  [ $FAILED -eq 1 ] && [ $ONLY_TIMEOUTS -eq 1 ] && "$LOADHELP" overloaded "$PEAK" && LOAD_TIMEOUT=1
+  [ $LOAD_TIMEOUT -eq 1 ] && [ $TRY -lt "$RETRIES" ] || break
+  TRY=$((TRY + 1)); CORES=$("$LOADHELP" cores)
+  echo; echo "Nur Timeouts bei Load $PEAK auf $CORES Kernen. Warte, bis die Last sinkt, dann Wiederholung $TRY von $RETRIES."
+  "$LOADHELP" wait || echo "Last ist nach der Wartezeit noch hoch, wiederhole trotzdem."
+done
 
 jq -n --arg sha "$SHA" --argjson r "$RESULTS" --argjson ok $([ $FAILED -eq 0 ] && echo true || echo false) \
   '{sha:$sha, ok:$ok, results:$r, at:(now|todate)}' > "$WORKDIR/verify.json"
 printf "**Checks auf Commit \`%s\`**\n\n$MD" "${SHA:0:7}" > "$WORKDIR/verify.md"
+if [ $LOAD_TIMEOUT -eq 1 ]; then
+  CORES=$("$LOADHELP" cores)
+  jq --argjson l "$PEAK" --argjson c "$CORES" --argjson n "$TRY" '. + {loadTimeout:true, load:$l, cores:$c, loadRetries:$n}' \
+    "$WORKDIR/verify.json" > "$WORKDIR/verify.json.tmp" && mv "$WORKDIR/verify.json.tmp" "$WORKDIR/verify.json"
+  printf "\n**Last-Timeout:** Alle Fehler sind Test-Timeouts bei Load %s auf %s Kernen (nach %s Wiederholungen). Das ist kein Fehler im Code und zählt nicht als Fix-Runde.\n" \
+    "$PEAK" "$CORES" "$TRY" >> "$WORKDIR/verify.md"
+  echo; echo "Rot nur durch Timeouts unter hoher Last (Load $PEAK auf $CORES Kernen). Kein Code ändern, factory-verify später erneut ausführen."
+  exit 3
+fi
 echo; [ $FAILED -eq 0 ] && echo "Alle Checks bestanden auf ${SHA:0:7}." || echo "Mindestens ein Check ist fehlgeschlagen."
 exit $FAILED

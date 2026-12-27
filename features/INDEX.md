@@ -1,6 +1,6 @@
 # Features
 
-Nächste freie ID: SF-16
+Nächste freie ID: SF-17
 
 | ID | Feature | Status | Ordner |
 |----|---------|--------|--------|
@@ -19,3 +19,4 @@ Nächste freie ID: SF-16
 | SF-13 | Sidecar-Tailnet-Hostname an bpm-Konvention anpassen | Planned | features/SF-13-sidecar-hostname-bpm-prefix/ |
 | SF-14 | Kacheln nach Orga gruppiert mit Kürzel, Badge statt Zähler-Text, Orga-Filter | Planned | features/SF-14-pr-card-orga-grouping-and-filter/ |
 | SF-15 | Doku, Offline-Verhalten und Concurrency-Regel für den self-hosted Runner (v2, reduzierter Scope) | Planned | features/SF-15-ico-self-hosted-runner/ |
+| SF-16 | Check für verwaiste Specs ohne Factory-Issue | Planned | features/SF-16-check-orphaned-specs/ |

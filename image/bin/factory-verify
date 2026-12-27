@@ -23,6 +23,10 @@ if ! CHECKS=$(jq -er '.checks | select(type == "object") | to_entries | map(sele
   exit 2
 fi
 
+# Hostweite Grenze für gleichzeitige Prüfläufe (#81): wartet auf einen freien Verify-Slot
+source "$(dirname "${BASH_SOURCE[0]}")/factory-verify-slots"
+verify_slot_acquire || exit $?
+
 SHA=$(git rev-parse HEAD)
 RESULTS="[]"; FAILED=0
 MD="| Check | Befehl | Ergebnis |\n|---|---|---|\n"

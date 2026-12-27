@@ -3,38 +3,68 @@
 # Ein Check, der nur in Test-Timeouts läuft, während der Host überlastet ist, sagt nichts über den Code.
 #
 #   factory-verify-load load              1-Minuten-Load des Hosts (/proc/loadavg zeigt im Container die Host-Last)
+#   factory-verify-load peak <bisher>     höhere von <bisher> und aktueller Last
 #   factory-verify-load cores             Kernzahl des Hosts (FACTORY_HOST_CPUS, sonst nproc --all)
 #   factory-verify-load overloaded <load> Exit 0, wenn <load> über der Kernzahl liegt
-#   factory-verify-load is-timeout <exit> Exit 0, wenn die Check-Ausgabe (stdin) nach Test-Timeout aussieht
+#   factory-verify-load is-timeout <exit> Exit 0, wenn die Check-Ausgabe (stdin) nur nach Test-Timeout aussieht
 #   factory-verify-load wait              wartet, bis die Last unter der Kernzahl liegt (begrenzt); Exit 1 bei Zeitablauf
 #
-# Umgebung (für Tests einstellbar):
+# Umgebung (für Tests einstellbar, ungültige Werte fallen auf den Standard zurück):
 #   FACTORY_LOADAVG_FILE    Quelle der Last (Standard /proc/loadavg)
 #   FACTORY_HOST_CPUS       Kernzahl des Hosts (Standard: nproc --all)
 #   FACTORY_LOAD_WAIT_MAX   höchstens so viele Sekunden warten (Standard 900)
 #   FACTORY_LOAD_WAIT_POLL  Abstand der Messungen in Sekunden (Standard 15)
 set -uo pipefail
 
-load() { awk '{print $1; exit}' "${FACTORY_LOADAVG_FILE:-/proc/loadavg}" 2>/dev/null || echo 0; }
+# Nicht-negative Dezimalzahl (z. B. 3, 0.1, 34.56)
+is_number() { [[ "${1:-}" =~ ^[0-9]+([.][0-9]+)?$ ]]; }
+# Wie is_number, aber größer als 0
+is_positive() { is_number "$1" && awk -v n="$1" 'BEGIN { exit !(n + 0 > 0) }'; }
+
+load() {
+  local l; l=$(awk '{print $1; exit}' "${FACTORY_LOADAVG_FILE:-/proc/loadavg}" 2>/dev/null)
+  is_number "$l" && echo "$l" || echo 0
+}
 cores() {
-  if [ -n "${FACTORY_HOST_CPUS:-}" ]; then echo "$FACTORY_HOST_CPUS"; else nproc --all 2>/dev/null || nproc; fi
+  if is_positive "${FACTORY_HOST_CPUS:-}"; then echo "$FACTORY_HOST_CPUS"; else nproc --all 2>/dev/null || nproc; fi
 }
 overloaded() { awk -v l="$1" -v c="$(cores)" 'BEGIN { exit !(l + 0 > c + 0) }'; }
+peak() {
+  local a="${1:-0}" b; b=$(load)
+  is_number "$a" || a=0
+  awk -v a="$a" -v b="$b" 'BEGIN { print (b + 0 > a + 0) ? b : a }'
+}
+
+# Vorsichtig: Nur wenn die Ausgabe nach Test-Timeout aussieht UND nichts nach einem anderen Fehler.
+# Im Zweifel ist es ein echter Fehler (Exit 1).
+TIMEOUT_RE='timed out|exceeded timeout|timeout of [0-9]+ ?m?s|timeout [0-9]+ ?m?s exceeded'
+is_timeout() {
+  local out; out=$(cat)
+  grep -qiE "$TIMEOUT_RE" <<<"$out" || return 1
+  # Klare Zeichen für echte Fehler: Assertions, Erwartungen, Fehlerzeilen ohne Timeout (TypeError:, Error: …)
+  grep -qE 'AssertionError|Assertion failed|expected .+ to |Expected:|Received:' <<<"$out" && return 1
+  local errors; errors=$(grep -E '[A-Za-z]*Error( \[[A-Z_]+\])?:' <<<"$out")
+  [ -n "$errors" ] && grep -qviE "$TIMEOUT_RE" <<<"$errors" && return 1
+  return 0
+}
 
 case "${1:-}" in
   load) load ;;
+  peak) peak "${2:-0}" ;;
   cores) cores ;;
   overloaded) overloaded "${2:?Load fehlt}" ;;
   is-timeout)
     # 124 = Exit-Code von timeout(1). Sonst typische Meldungen von vitest, jest, mocha, node:test, Playwright.
     [ "${2:-}" = 124 ] && { cat >/dev/null; exit 0; }
-    grep -qiE 'timed out|exceeded timeout|timeout of [0-9]+ ?m?s|timeout [0-9]+ ?m?s exceeded|ETIMEDOUT' ;;
+    is_timeout ;;
   wait)
     MAX="${FACTORY_LOAD_WAIT_MAX:-900}"; POLL="${FACTORY_LOAD_WAIT_POLL:-15}"
+    is_number "$MAX" || MAX=900
+    is_positive "$POLL" || POLL=15
     START=$(date +%s.%N)
     while overloaded "$(load)"; do
       awk -v s="$START" -v n="$(date +%s.%N)" -v m="$MAX" 'BEGIN { exit !(n - s >= m) }' && exit 1
       sleep "$POLL"
     done ;;
-  *) echo "Aufruf: factory-verify-load load|cores|overloaded <load>|is-timeout <exit>|wait" >&2; exit 2 ;;
+  *) echo "Aufruf: factory-verify-load load|peak <bisher>|cores|overloaded <load>|is-timeout <exit>|wait" >&2; exit 2 ;;
 esac

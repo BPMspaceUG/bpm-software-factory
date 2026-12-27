@@ -22,7 +22,7 @@ Baut auf den Skills aus [mattpocock/skills](https://github.com/mattpocock/skills
 - **Bau** (die Factory ruft die Skills nacheinander auf, jeder Schritt mit frischem Kontext):
   1. Schritt **Architektur** → `/to-tickets` (ohne Rückfrage an den Menschen; Zerlegung als Info-Kommentar ins Spec-Issue)
   2. Schritt **Umsetzung** → `/implement-spec` auf dem Branch `factory/<nummer>` (Sub-Agents, `/tdd`, `/code-review`), Entwurfs-PR
-  3. Schritt **Tests** → Abschluss: `factory-verify` auf dem gepushten Stand, PR-Text nach `/pr`, Meldung `built`
+  3. Schritt **Tests** → Abschluss: `factory-verify` auf dem gepushten Stand, PR-Text nach `/pr`, Meldung `built`. Rot heißt: zurück zu `/implement`, höchstens drei Fix-Runden, dann `failed`. Eine Runde mit **Last-Timeout** (Exit 3, `"loadTimeout": true`: nur Test-Timeouts bei überlastetem Host) zählt nicht dazu: Code nicht ändern, `factory-verify` erneut ausführen; erst nach drei Last-Timeouts in Folge `failed` mit der Last als Ursache.
 - **Abnahme** (eigener Lauf, neuer Agent): Spec-Issue, Akzeptanzkriterien der Tickets und Testszenarien im Browser prüfen. Bestanden → **Review**, sonst zurück in den Bau (max. 2 Runden, danach Review mit „Abnahme nicht bestanden“).
 - **Rückgabe, Änderungswunsch, erneuter Versuch:** `/implement` mit den Befunden auf demselben Branch, dann wieder Abschluss.
 

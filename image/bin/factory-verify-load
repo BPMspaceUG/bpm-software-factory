@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Hilfsfunktionen für factory-verify: Timeouts unter hoher Host-Last erkennen (#82).
+# Ein Check, der nur in Test-Timeouts läuft, während der Host überlastet ist, sagt nichts über den Code.
+#
+#   factory-verify-load load              1-Minuten-Load des Hosts (/proc/loadavg zeigt im Container die Host-Last)
+#   factory-verify-load cores             Kernzahl des Hosts (FACTORY_HOST_CPUS, sonst nproc --all)
+#   factory-verify-load overloaded <load> Exit 0, wenn <load> über der Kernzahl liegt
+#   factory-verify-load is-timeout <exit> Exit 0, wenn die Check-Ausgabe (stdin) nach Test-Timeout aussieht
+#   factory-verify-load wait              wartet, bis die Last unter der Kernzahl liegt (begrenzt); Exit 1 bei Zeitablauf
+#
+# Umgebung (für Tests einstellbar):
+#   FACTORY_LOADAVG_FILE    Quelle der Last (Standard /proc/loadavg)
+#   FACTORY_HOST_CPUS       Kernzahl des Hosts (Standard: nproc --all)
+#   FACTORY_LOAD_WAIT_MAX   höchstens so viele Sekunden warten (Standard 900)
+#   FACTORY_LOAD_WAIT_POLL  Abstand der Messungen in Sekunden (Standard 15)
+set -uo pipefail
+
+load() { awk '{print $1; exit}' "${FACTORY_LOADAVG_FILE:-/proc/loadavg}" 2>/dev/null || echo 0; }
+cores() {
+  if [ -n "${FACTORY_HOST_CPUS:-}" ]; then echo "$FACTORY_HOST_CPUS"; else nproc --all 2>/dev/null || nproc; fi
+}
+overloaded() { awk -v l="$1" -v c="$(cores)" 'BEGIN { exit !(l + 0 > c + 0) }'; }
+
+case "${1:-}" in
+  load) load ;;
+  cores) cores ;;
+  overloaded) overloaded "${2:?Load fehlt}" ;;
+  is-timeout)
+    # 124 = Exit-Code von timeout(1). Sonst typische Meldungen von vitest, jest, mocha, node:test, Playwright.
+    [ "${2:-}" = 124 ] && { cat >/dev/null; exit 0; }
+    grep -qiE 'timed out|exceeded timeout|timeout of [0-9]+ ?m?s|timeout [0-9]+ ?m?s exceeded|ETIMEDOUT' ;;
+  wait)
+    MAX="${FACTORY_LOAD_WAIT_MAX:-900}"; POLL="${FACTORY_LOAD_WAIT_POLL:-15}"
+    START=$(date +%s.%N)
+    while overloaded "$(load)"; do
+      awk -v s="$START" -v n="$(date +%s.%N)" -v m="$MAX" 'BEGIN { exit !(n - s >= m) }' && exit 1
+      sleep "$POLL"
+    done ;;
+  *) echo "Aufruf: factory-verify-load load|cores|overloaded <load>|is-timeout <exit>|wait" >&2; exit 2 ;;
+esac

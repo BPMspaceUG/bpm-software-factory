@@ -366,6 +366,13 @@ test("Bau mit grünen Checks auf dem gepushten Commit geht in die Abnahme", asyn
   assert.equal(r.failedComment, "");
 });
 
+test("Bau mit Last-Timeout in verify.json gilt nie als gebaut (#82)", async () => {
+  const verify = JSON.stringify({ sha: headSha, ok: false, loadTimeout: true, load: 34, cores: 8, results: [{ name: "test", exit: 1 }] });
+  const r = await finishRun("build", { "status.json": '{"status":"accepting","pr":"https://x/pull/1"}', "verify.json": verify, "claude.jsonl": result() });
+  assert.equal(r.metric.status, "failed");
+  assert.ok(r.failedComment.includes("Pflicht-Checks"));
+});
+
 test("Abnahme mit gemeldetem Erfolg, aber CLI-Fehler zählt als Fehlschlag", async () => {
   const r = await finishRun("accept", { "status.json": '{"status":"review"}', "claude.jsonl": result({ is_error: true }) }, 1);
   assert.equal(r.metric.status, "failed");

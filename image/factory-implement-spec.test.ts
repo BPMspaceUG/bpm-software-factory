@@ -1,0 +1,138 @@
+// Tests für factory-implement-spec: den Umsetzungsschritt mit Behandlung eines gestoppten Ticket-Sub-Agents (#84).
+// Gefälschtes `claude` und `gh`, Wegwerf-Git-Repo mit einem nackten "origin".
+// Ausführen: node --test image/factory-implement-spec.test.ts   (braucht kein GitHub, kein Docker, keine Tokens)
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+const BIN = join(import.meta.dirname, "bin");
+const STOP = 'Background tasks still running 10m after the last turn (subagent "Implement ticket #93"); stopping them.';
+const GIT_ENV = { GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t", GIT_CONFIG_GLOBAL: "/dev/null" };
+
+/**
+ * Baut /work nach: repo/ (Integrations-Branch factory/79 ausgecheckt, gepusht nach origin.git) mit .factory/setup.json.
+ * `calls` = Bash-Skripte für den 1., 2., … Aufruf des gefälschten claude (cwd = repo, $WT = Ticket-Worktree falls angelegt).
+ */
+function setup(opts: { check: string; calls: string[]; worktree?: boolean }) {
+  const work = mkdtempSync(join(tmpdir(), "sf-spec-"));
+  const bin = join(work, "bin");
+  mkdirSync(bin);
+  const git = (args: string[], cwd = join(work, "repo")) => execFileSync("git", args, { cwd, env: { ...process.env, ...GIT_ENV }, encoding: "utf8" }).trim();
+  git(["init", "-q", "--bare", "-b", "main", join(work, "origin.git")], work);
+  mkdirSync(join(work, "repo", ".factory"), { recursive: true });
+  git(["init", "-q", "-b", "main"]); git(["remote", "add", "origin", join(work, "origin.git")]);
+  writeFileSync(join(work, "repo", ".factory", "setup.json"), JSON.stringify({ install: "true", checks: { test: opts.check } }));
+  writeFileSync(join(work, "repo", "a.txt"), "a\n");
+  git(["add", "-A"]); git(["commit", "-q", "-m", "init"]); git(["push", "-q", "origin", "HEAD:main"]);
+  git(["checkout", "-q", "-b", "factory/79"]); git(["push", "-q", "-u", "origin", "factory/79"]);
+  const wt = join(work, "repo", ".claude", "worktrees", "agent-1");
+  if (opts.worktree) git(["worktree", "add", "-q", "-b", "ticket/93", wt, "factory/79"]);
+
+  // Gefälschtes claude: zählt die Aufrufe, hält den Prompt fest und führt das Skript für diesen Aufruf aus
+  writeFileSync(join(bin, "claude"), `#!/usr/bin/env bash
+n=$(( $(cat "${work}/calls" 2>/dev/null || echo 0) + 1 )); echo $n > "${work}/calls"
+printf '%s' "$2" > "${work}/prompt.$n"
+export WT="${wt}"
+case $n in
+${opts.calls.map((s, i) => `${i + 1}) ${s} ;;`).join("\n")}
+esac
+exit 0
+`);
+  // Gefälschtes gh: hält Argumente und Kommentartext fest
+  writeFileSync(join(bin, "gh"), `#!/usr/bin/env bash\necho "$*" >> "${work}/gh.log"\n[ "$1 $2" = "issue comment" ] && cat >> "${work}/gh.comments"\nexit 0\n`);
+  chmodSync(join(bin, "claude"), 0o755); chmodSync(join(bin, "gh"), 0o755);
+  writeFileSync(join(work, "playbook.md"), "Regeln");
+
+  const run = () => {
+    const r = spawnSync("bash", [join(BIN, "factory-implement-spec"), "/implement-spec https://x/79"], {
+      cwd: join(work, "repo"), encoding: "utf8", timeout: 60_000,
+      env: { ...process.env, ...GIT_ENV, PATH: `${bin}:${BIN}:${process.env.PATH}`, FACTORY_WORK: work, FACTORY_PLAYBOOK: join(work, "playbook.md"),
+        MODEL: "opus", REPO: "o/r", ISSUE: "79", BRANCH: "factory/79", FACTORY_STEP: "implement-spec",
+        FACTORY_BG_STOP_GRACE_SECONDS: "1", FACTORY_BG_STOP_POLL_SECONDS: "0.2" },
+    });
+    const read = (f: string) => (existsSync(join(work, f)) ? readFileSync(join(work, f), "utf8") : "");
+    return { code: r.status, out: r.stdout + r.stderr, read, calls: Number(read("calls").trim() || 0),
+      origin: (ref = "factory/79") => git(["--git-dir", join(work, "origin.git"), "log", "--format=%H %s", ref], work) };
+  };
+  return { work, wt, git, run };
+}
+
+// Erster Aufruf: Sub-Agent hinterlässt fertige, uncommittete Arbeit, Stopp-Meldung, Aufruf hängt
+const STOPPED_IN_WT = `echo fertig > "$WT/feature.txt"; echo '${STOP}' >&2; sleep 60`;
+
+test("Stopp + grüne Checks im Ticket-Worktree: ein Commit für das Ticket auf factory/79, gepusht, Info-Kommentar, frischer Aufruf", () => {
+  const s = setup({ check: "test -f feature.txt", worktree: true, calls: [STOPPED_IN_WT, "true"] });
+  const r = s.run();
+  assert.equal(r.code, 0, r.out);
+  assert.equal(r.calls, 2);
+  const log = r.origin().split("\n");
+  assert.equal(log.length, 2, log.join("\n")); // init + Ticket-Commit
+  assert.match(log[0], /#93/);
+  assert.equal(s.git(["show", "origin/factory/79:feature.txt"]), "fertig");
+  const sha = log[0].slice(0, 7);
+  assert.match(r.read("gh.log"), /issue comment 79 -R o\/r/);
+  assert.match(r.read("gh.comments"), /Implement ticket #93/);
+  assert.ok(r.read("gh.comments").includes(sha), r.read("gh.comments"));
+  assert.match(r.read("prompt.2"), /^\/implement-spec https:\/\/x\/79/);
+  assert.match(r.read("prompt.2"), /#93/);
+  // Stopp ist erledigt: kein offener Stopp mehr für den Runner, aber im Verlauf festgehalten
+  assert.equal(r.read("subagent-stop.json"), "");
+  assert.match(r.read("subagent-stops.jsonl"), /"ticket":93/);
+  // Zwischenprüfung überschreibt nicht das Ergebnis von factory-verify für die Abnahme
+  assert.equal(r.read("verify.json"), "");
+});
+
+test("Stopp + grüne Checks direkt im Integrations-Checkout: Commit für das Ticket auf factory/79, gepusht", () => {
+  const s = setup({ check: "test -f feature.txt", calls: [`echo fertig > feature.txt; echo '${STOP}' >&2; sleep 60`, "true"] });
+  const r = s.run();
+  assert.equal(r.code, 0, r.out);
+  assert.equal(r.calls, 2);
+  const log = r.origin().split("\n");
+  assert.equal(log.length, 2);
+  assert.match(log[0], /^\w+ feat\(#93\)/);
+  assert.equal(s.git(["status", "--porcelain"]), "");
+});
+
+test("Stopp + nichts zu committen: kein leerer Commit, frischer Aufruf, Stopp erledigt", () => {
+  const s = setup({ check: "false", worktree: true, calls: [`echo '${STOP}' >&2; sleep 60`, "true"] });
+  const r = s.run();
+  assert.equal(r.code, 0, r.out);
+  assert.equal(r.calls, 2);
+  assert.equal(r.origin().split("\n").length, 1);
+  assert.equal(r.read("subagent-stop.json"), "");
+  assert.match(r.read("subagent-stops.jsonl"), /"result":"nothing"/);
+  assert.match(r.read("prompt.2"), /#93/);
+});
+
+test("Stopp + rote Checks: Lauf endet wie bisher (Exit 75), nichts committet oder gepusht, Stand unverändert", () => {
+  const s = setup({ check: "test -f gibt-es-nicht", worktree: true, calls: [STOPPED_IN_WT, "true"] });
+  const r = s.run();
+  assert.equal(r.code, 75, r.out);
+  assert.equal(r.calls, 1);
+  assert.equal(r.origin().split("\n").length, 1);
+  assert.equal(s.git(["log", "--oneline", "factory/79"]).split("\n").length, 1);
+  assert.equal(s.git(["log", "--oneline", "ticket/93"]).split("\n").length, 1);
+  assert.equal(s.git(["status", "--porcelain"], s.wt), "?? feature.txt");
+  const stop = JSON.parse(r.read("subagent-stop.json"));
+  assert.equal(stop.killed, true);
+  assert.equal(stop.salvage.result, "red");
+  assert.deepEqual(stop.salvage.failed, ["test"]);
+  assert.equal(r.read("gh.comments"), "");
+});
+
+test("Zweiter Stopp eines anderen Tickets im frischen Aufruf wird ebenso übernommen", () => {
+  const stop94 = STOP.replace("#93", "#94");
+  const s = setup({ check: "true", worktree: true, calls: [STOPPED_IN_WT, `echo zwei > zwei.txt; echo '${stop94}' >&2; sleep 60`, "true"] });
+  const r = s.run();
+  assert.equal(r.code, 0, r.out);
+  assert.equal(r.calls, 3);
+  const subjects = r.origin().split("\n").map((l) => l.slice(41));
+  assert.equal(subjects.length, 3);
+  assert.match(subjects[0], /#94/);
+  assert.match(subjects[1], /#93/);
+  assert.equal(r.read("subagent-stops.jsonl").trim().split("\n").length, 2);
+});

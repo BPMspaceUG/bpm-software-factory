@@ -1,7 +1,7 @@
 {
   "install": "true",
   "checks": {
-    "test": "node --test runner/main.test.ts runner/status.test.ts runner/sidecar.test.ts scripts/add-repo.test.ts scripts/fill-tailnet-host.test.ts image/verify-load-timeout.test.ts",
-    "bash-syntax": "for f in setup.sh scripts/*.sh image/*.sh image/bin/factory-report image/bin/factory-screenshot image/bin/factory-verify image/bin/factory-verify-load; do bash -n \"$f\" || exit 1; done"
+    "test": "node --test runner/main.test.ts runner/status.test.ts runner/sidecar.test.ts scripts/add-repo.test.ts scripts/fill-tailnet-host.test.ts runner/verify-slots.test.ts image/verify-slots.test.ts image/verify-load-timeout.test.ts",
+    "bash-syntax": "for f in setup.sh scripts/*.sh image/*.sh image/bin/factory-report image/bin/factory-screenshot image/bin/factory-verify image/bin/factory-verify-slots image/bin/factory-verify-load; do bash -n \"$f\" || exit 1; done"
   }
 }

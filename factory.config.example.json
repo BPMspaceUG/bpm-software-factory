@@ -14,6 +14,7 @@
   "containerMemory": "3g",
   "containerCpus": 1,
   "_containerCpus": "CPU-Grenze pro Agent-Container (docker --cpus). Lässt Reserve für CI-Jobs auf dem self-hosted Runner. Weglassen = keine Grenze (Standard, wie bisher). Ungültige Werte (leer, negativ, keine Zahl) werden mit Log-Eintrag ignoriert.",
+  "_maxParallelVerify": "Wie viele factory-verify-Läufe hostweit gleichzeitig ihre Checks ausführen (über alle Job-Container und Repos). Weitere Läufe warten auf einen freien Verify-Slot (höchstens 30 Minuten, dann Abbruch mit Exit 75 statt rotem Check). Weglassen = Standard aus dem Rechner: ohne containerCpus 1, sonst Kerne geteilt durch containerCpus (abgerundet, mindestens 1). Faustregel: maxParallelVerify × containerCpus ≤ Kerne des Rechners; kleiner als maxParallel, wenn die Tests eines Repos viel CPU brauchen. Ungültige Werte (keine ganze Zahl ab 1) werden mit Log-Eintrag ignoriert.",
   "allowedUsers": [],
   "preview": {
     "host": "AUTO",

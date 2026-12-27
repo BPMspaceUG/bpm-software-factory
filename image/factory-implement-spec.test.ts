@@ -1,4 +1,4 @@
-// Tests für factory-implement-spec: den Umsetzungsschritt mit Behandlung eines gestoppten Ticket-Sub-Agents (#84).
+// Tests für factory-implement-spec: den Umsetzungsschritt mit Behandlung eines gestoppten Ticket-Sub-Agents (#84), einmaliger Neuversuch bei roten Checks (#85).
 // Gefälschtes `claude` und `gh`, Wegwerf-Git-Repo mit einem nackten "origin".
 // Ausführen: node --test image/factory-implement-spec.test.ts   (braucht kein GitHub, kein Docker, keine Tokens)
 
@@ -108,20 +108,61 @@ test("Stopp + nichts zu committen: kein leerer Commit, frischer Aufruf, Stopp er
   assert.match(r.read("prompt.2"), /#93/);
 });
 
-test("Stopp + rote Checks: Lauf endet wie bisher (Exit 75), nichts committet oder gepusht, Stand unverändert", () => {
+test("Stopp + rote Checks → genau ein frischer Aufruf für dasselbe Ticket mit Hinweis auf die roten Checks; Erfolg → Lauf geht normal weiter (#85)", () => {
   const s = setup({ check: "test -f gibt-es-nicht", worktree: true, calls: [STOPPED_IN_WT, "true"] });
   const r = s.run();
-  assert.equal(r.code, 75, r.out);
-  assert.equal(r.calls, 1);
+  assert.equal(r.code, 0, r.out);
+  assert.equal(r.calls, 2);
+  // Nichts committet oder gepusht, Stand des Tickets unverändert für den Neuversuch
   assert.equal(r.origin().split("\n").length, 1);
   assert.equal(s.git(["log", "--oneline", "factory/79"]).split("\n").length, 1);
-  assert.equal(s.git(["log", "--oneline", "ticket/93"]).split("\n").length, 1);
   assert.equal(s.git(["status", "--porcelain"], s.wt), "?? feature.txt");
+  const hint = r.read("prompt.2");
+  assert.match(hint, /^\/implement-spec https:\/\/x\/79/);
+  assert.match(hint, /Ticket #93/);
+  assert.match(hint, /`test`/);
+  assert.match(hint, /Woran der Sub-Agent „Implement ticket #93“ hing/);
+  // Der rote Stopp ist erledigt (Neuversuch erfolgreich): kein offener Stopp mehr für den Runner, aber im Verlauf
+  assert.equal(r.read("subagent-stop.json"), "");
+  const done = JSON.parse(r.read("subagent-stops.jsonl").trim());
+  assert.equal(done.ticket, 93);
+  assert.equal(done.salvage.result, "red");
+  assert.deepEqual(done.salvage.failed, ["test"]);
+  assert.equal(r.read("gh.comments"), "");
+});
+
+test("Stopp + rote Checks, Neuversuch wird wieder gestoppt und bleibt rot → Exit 75, kein dritter Aufruf, Stopp-Akte als neu versucht markiert (#85)", () => {
+  const s = setup({ check: "test -f gibt-es-nicht", worktree: true, calls: [STOPPED_IN_WT, `echo '${STOP}' >&2; sleep 60`, "true"] });
+  const r = s.run();
+  assert.equal(r.code, 75, r.out);
+  assert.equal(r.calls, 2);
+  assert.equal(r.origin().split("\n").length, 1);
   const stop = JSON.parse(r.read("subagent-stop.json"));
+  assert.equal(stop.ticket, 93);
   assert.equal(stop.killed, true);
   assert.equal(stop.salvage.result, "red");
   assert.deepEqual(stop.salvage.failed, ["test"]);
-  assert.equal(r.read("gh.comments"), "");
+  assert.equal(stop.retried, true);
+});
+
+test("Roter Stopp eines anderen Tickets während des Neuversuchs bekommt seinen eigenen Neuversuch (#85)", () => {
+  const stop94 = STOP.replace("#93", "#94");
+  const s = setup({ check: "test -f gibt-es-nicht", worktree: true, calls: [STOPPED_IN_WT, `echo '${stop94}' >&2; sleep 60`, "true"] });
+  const r = s.run();
+  assert.equal(r.code, 0, r.out);
+  assert.equal(r.calls, 3);
+  assert.match(r.read("prompt.2"), /Ticket #93/);
+  assert.match(r.read("prompt.3"), /Ticket #94/);
+  assert.equal(r.read("subagent-stop.json"), "");
+});
+
+test("Info-Kommentar zu einem übernommenen Stopp nennt, woran der Sub-Agent hing (#86)", () => {
+  const fixture = join(import.meta.dirname, "fixtures", "subagent-stuck.jsonl");
+  const s = setup({ check: "true", worktree: true, calls: [`cat '${fixture}'; ${STOPPED_IN_WT}`, "true"] });
+  const r = s.run();
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.read("gh.comments"), /hing zuletzt an: `npx vitest --watch/);
+  assert.ok(!r.read("gh.comments").includes("ghp_"));
 });
 
 test("Zweiter Stopp eines anderen Tickets im frischen Aufruf wird ebenso übernommen", () => {

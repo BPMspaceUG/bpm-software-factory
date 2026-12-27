@@ -37,6 +37,8 @@ redact() { sed -E -e 's/sk-ant-[A-Za-z0-9_-]+/[Zugangsdaten entfernt]/g' \
 [ -f "$STOP_FILE" ] || { log "Kein Sub-Agent-Stopp festgehalten"; exit 2; }
 TICKET=$(jq -r '.ticket // empty' "$STOP_FILE" 2>/dev/null)
 NAME=$(jq -r '.subagent // empty' "$STOP_FILE" 2>/dev/null | redact)
+# Woran der Sub-Agent hing (von factory-claude ermittelt, #86), für den Info-Kommentar
+CAUSE=$(jq -r '.cause.text // empty' "$STOP_FILE" 2>/dev/null | tr '\n' ' ' | redact)
 
 # Ergebnis in der Stopp-Akte festhalten und beenden: done_with <exit> <result> <sha> <grund> [rote-checks-json]
 done_with() {
@@ -120,6 +122,7 @@ git push -q -u origin "HEAD:refs/heads/$BRANCH" >/dev/null 2>&1 || done_with 2 u
   echo "### ℹ️ Gestoppten Sub-Agent übernommen"; echo
   echo "Der Sub-Agent „$NAME“ für Ticket #$TICKET lief nach dem letzten Turn weiter und wurde gestoppt." \
     "Die Checks aus \`.factory/setup.json\` waren auf seinem Stand grün; der Stand ist als ${NEW:0:7} auf \`$BRANCH\` committet und gepusht."; echo
+  [ -n "$CAUSE" ] && { echo "**Woran er hing:** $CAUSE"; echo; }
   echo "_Die Factory macht mit den übrigen offenen Tickets weiter._"; } | redact \
   | gh issue comment "$ISSUE" -R "$REPO" --body-file - >/dev/null || log "Info-Kommentar fehlgeschlagen"
 

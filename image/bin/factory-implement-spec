@@ -8,8 +8,15 @@
 # /implement-spec-Aufruf mit demselben Prompt und einem Hinweis, dass das Ticket erledigt ist; er macht mit den
 # übrigen offenen Tickets weiter. Höchstens FACTORY_MAX_SUBAGENT_STOPS (Standard 10) solche Stopps pro Lauf.
 #
-# Rote Checks oder ein nicht zuzuordnender Stopp: Exit 75 wie bisher, subagent-stop.json bleibt für den Runner.
-# (Hier setzt der einmalige Neuversuch für rote Tickets an, #85.)
+# Rote Checks auf dem Stand des Tickets (#85): genau ein Neuversuch pro Ticket und Lauf. Ein frischer
+# /implement-spec-Aufruf bekommt den Hinweis, dass Ticket #N gestoppt wurde und welche Checks rot waren (und woran
+# der Sub-Agent hing); er soll das Ticket zuerst fertigstellen und dann mit den übrigen weitermachen. Die rote
+# Stopp-Akte wandert dafür nach subagent-stops.jsonl. Wird dasselbe Ticket im Neuversuch wieder gestoppt und bleibt
+# rot (oder ist der Stopp nicht zuzuordnen), endet der Schritt mit Exit 75; subagent-stop.json bekommt
+# retried: true, damit der Runner im Fehlerkommentar den einmaligen Neuversuch nennt. Kein dritter Versuch.
+# Ein roter Stopp eines anderen Tickets während des Neuversuchs zählt als erster Stopp dieses Tickets.
+#
+# Nicht zuzuordnender Stopp (factory-subagent-stop Exit 2): Exit 75 wie bisher, subagent-stop.json bleibt für den Runner.
 #
 # Exit-Code: der des letzten Claude-Aufrufs (75 = hängender Aufruf nach Sub-Agent-Stopp, nicht übernommen).
 set -uo pipefail
@@ -20,13 +27,41 @@ STOP_EXIT=75
 MAX="${FACTORY_MAX_SUBAGENT_STOPS:-10}"
 export FACTORY_STEP="${FACTORY_STEP:-implement-spec}"
 
+STOP_FILE="$WORKDIR/subagent-stop.json"
+RETRIED=" " # Tickets, die in diesem Lauf schon einmal neu versucht wurden (" 93 94 ")
+
 factory-claude "$PROMPT"; CODE=$?
 HANDLED=0
 while [ $CODE -eq $STOP_EXIT ] && [ $HANDLED -lt "$MAX" ]; do
-  factory-subagent-stop || exit $CODE
+  factory-subagent-stop; SALVAGE=$?
+  TICKET=$(jq -r '.ticket // empty' "$STOP_FILE" 2>/dev/null)
+  if [ $SALVAGE -ne 0 ]; then
+    # Rot oder nicht zuzuordnen, und das Ticket hatte seinen Neuversuch schon: Lauf endet (Runner meldet failed)
+    if [ -n "$TICKET" ] && [[ "$RETRIED" == *" $TICKET "* ]]; then
+      jq '.retried = true' "$STOP_FILE" > "$STOP_FILE.tmp" && mv "$STOP_FILE.tmp" "$STOP_FILE"
+      echo "[factory] Ticket #$TICKET wurde schon einmal neu versucht, kein weiterer Versuch" >&2
+      exit $CODE
+    fi
+    [ $SALVAGE -eq 1 ] || exit $CODE
+  else
+    LAST=$(tail -n 1 "$WORKDIR/subagent-stops.jsonl")
+    TICKET=$(jq -r '.ticket' <<<"$LAST")
+  fi
   HANDLED=$((HANDLED + 1))
-  LAST=$(tail -n 1 "$WORKDIR/subagent-stops.jsonl")
-  TICKET=$(jq -r '.ticket' <<<"$LAST"); SHA=$(jq -r '.salvage.sha // empty' <<<"$LAST")
+  if [ $SALVAGE -eq 1 ]; then
+    # Rote Checks: einmaliger Neuversuch für dieses Ticket
+    FAILED=$(jq -r '[.salvage.failed[]? | "`" + . + "`"] | join(", ")' "$STOP_FILE")
+    CAUSE=$(jq -r '.cause.text // empty' "$STOP_FILE" | tr '\n' ' ')
+    jq -c . "$STOP_FILE" >> "$WORKDIR/subagent-stops.jsonl" && rm -f "$STOP_FILE"
+    RETRIED="$RETRIED$TICKET "
+    echo "[factory] Neuversuch für Ticket #$TICKET nach Stopp des Sub-Agents mit roten Checks" >&2
+    factory-claude "$PROMPT
+
+Hinweis der Factory: Der Sub-Agent für Ticket #$TICKET wurde nach seinem letzten Turn gestoppt, und sein Stand hat die Checks aus .factory/setup.json nicht bestanden (rot: ${FAILED:-unbekannt}).${CAUSE:+ $CAUSE}
+Der Stand ist nicht committet. Stelle zuerst Ticket #$TICKET fertig, bis die Checks grün sind, und mach danach mit den übrigen offenen Tickets weiter (Entwurfs-PR wie gewohnt anlegen bzw. weiter nutzen). Warte nicht auf Hintergrundprozesse, die sich nicht selbst beenden (z. B. Watch-Modus oder Dev-Server). Das ist der einzige Neuversuch für dieses Ticket."; CODE=$?
+    continue
+  fi
+  SHA=$(jq -r '.salvage.sha // empty' <<<"$LAST")
   if [ -n "$SHA" ]; then
     DONE="sein grüner Stand ist als ${SHA:0:7} auf $BRANCH committet und gepusht. Ticket #$TICKET gilt damit als umgesetzt, setze es nicht erneut um."
   else

@@ -469,14 +469,25 @@ export type SubagentStop = {
   subagent?: string | null; ticket?: number | null; message?: string; killed?: boolean; grace_seconds?: number; step?: string | null;
   /** Von factory-claude zum Zeitpunkt des Stopps ermittelt (factory-stuck-call.mjs) */
   cause?: { calls?: { tool?: unknown; command?: unknown; background?: unknown }[]; text?: string } | null;
+  /** Von factory-subagent-stop: Ergebnis der Übernahme (red = Checks rot, failed = Namen der roten Checks) */
+  salvage?: { result?: string; failed?: unknown[] } | null;
+  /** Von factory-implement-spec: das Ticket hatte seinen einmaligen Neuversuch schon (#85) */
+  retried?: boolean;
 };
 
 /** Grund für den Fehlerkommentar, wenn der Job einen nach der Stopp-Meldung hängenden Claude-Aufruf beendet hat. */
 export function subagentStopProblem(stop: SubagentStop): string {
   const who = stop.subagent ? `Der Sub-Agent „${stop.subagent}“${stop.ticket ? ` (Ticket #${stop.ticket})` : ""}` : "Ein Sub-Agent";
   const grace = stop.grace_seconds ? ` ${stop.grace_seconds} Sekunden` : "";
-  return `${who} lief nach dem letzten Turn im Hintergrund weiter und wurde von Claude Code nach 10 Minuten gestoppt. ` +
+  const text = `${who} lief nach dem letzten Turn im Hintergrund weiter und wurde von Claude Code nach 10 Minuten gestoppt. ` +
     `Danach hat sich der Claude-Aufruf nicht beendet, der Job hat ihn nach${grace} Wartezeit abgebrochen.`;
+  if (!stop.retried) return text;
+  // Zweiter Stopp desselben Tickets nach dem einmaligen Neuversuch (factory-implement-spec, #85)
+  const failed = Array.isArray(stop.salvage?.failed) ? stop.salvage.failed.map((n) => "`" + String(n).replace(/`/g, "'") + "`").join(", ") : "";
+  const ticket = stop.ticket ? `Ticket #${stop.ticket}` : "Das Ticket";
+  return `${text} ${ticket} wurde einmal neu versucht, weil die Checks aus \`.factory/setup.json\` auf seinem Stand nicht grün waren; ` +
+    `auch der Neuversuch wurde so gestoppt` + (stop.salvage?.result === "red" ? `, und die Checks blieben rot${failed ? ` (${failed})` : ""}.` : ".") +
+    ` Einen weiteren Versuch gibt es in diesem Lauf nicht.`;
 }
 
 /** Woran der gestoppte Sub-Agent hing (#86): offene Aufrufe aus der stream-json-Ausgabe des Jobs (`stream`, claude.jsonl).

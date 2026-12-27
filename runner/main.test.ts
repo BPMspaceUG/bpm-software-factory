@@ -410,6 +410,22 @@ test("Fehlerkommentar nach Sub-Agent-Stopp ohne erkennbaren Befehl sagt das und 
   assert.ok(r.failedComment.includes("**Woran er hing:** Woran der Sub-Agent „Implement ticket #93“ hing, ließ sich aus der Ausgabe nicht feststellen."), r.failedComment);
 });
 
+test("Fehlerkommentar nach zweitem roten Stopp desselben Tickets sagt, dass es einmal neu versucht wurde, und nennt Sub-Agent und rote Checks (#85)", async () => {
+  const stop = JSON.stringify({ subagent: "Implement ticket #93", ticket: 93, message: "stopping them", killed: true, grace_seconds: 120,
+    salvage: { result: "red", sha: null, reason: "Checks aus .factory/setup.json nicht grün", failed: ["test", "lint"] }, retried: true });
+  const r = await finishRun("build", { "status.json": '{"status":"working"}', "subagent-stop.json": stop, "claude.jsonl": result() }, 75);
+  assert.equal(r.metric.status, "failed");
+  assert.ok(r.failedComment.includes('Sub-Agent „Implement ticket #93“ (Ticket #93)'), r.failedComment);
+  assert.ok(r.failedComment.includes("Ticket #93 wurde einmal neu versucht"), r.failedComment);
+  assert.ok(r.failedComment.includes("`test`, `lint`"), r.failedComment);
+});
+
+test("Fehlerkommentar nach Sub-Agent-Stopp ohne Neuversuch erwähnt keinen Neuversuch", async () => {
+  const stop = JSON.stringify({ subagent: "Implement ticket #93", ticket: 93, message: "stopping them", killed: true });
+  const r = await finishRun("build", { "status.json": '{"status":"working"}', "subagent-stop.json": stop, "claude.jsonl": result() }, 75);
+  assert.ok(!r.failedComment.includes("neu versucht"), r.failedComment);
+});
+
 test("Festgehaltener Stopp, nach dem sich Claude Code selbst beendet hat, ändert die Auswertung nicht", async () => {
   const verify = JSON.stringify({ sha: headSha, ok: true, results: [{ name: "lint", exit: 0 }] });
   const stop = JSON.stringify({ subagent: "Implement ticket #93", ticket: 93, message: "x", killed: false });

@@ -26,8 +26,9 @@ const KILL_TOOLS = new Set(["KillShell", "KillBash"]);
 const OUTPUT_TOOLS = new Set(["BashOutput", "TaskOutput"]);
 const MAX_COMMAND = 120;
 
-/** Schwärzt Zugangsdaten (gleiche Muster wie redact() in runner/main.ts, der Runner schwärzt zusätzlich selbst). */
-function redact(text) {
+/** Schwärzt Zugangsdaten. Einzige Fassung in JavaScript: der Runner nutzt sie als redact() für alles, was öffentlich
+ *  in GitHub landet; die sed-Fassung in factory-subagent-stop hält dieselben Muster in derselben Reihenfolge ein. */
+export function redact(text) {
   // Variablen zuerst, damit von "GH_TOKEN=ghp_…" kein Rest des Platzhalters stehen bleibt
   return text
     .replace(/(CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY|GH_TOKEN|GITHUB_TOKEN)=\S+/g, "$1=[entfernt]")

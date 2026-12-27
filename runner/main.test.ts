@@ -61,6 +61,10 @@ test("redact entfernt Zugangsdaten aus öffentlichen Texten", () => {
   assert.ok(!out.includes("geheim"));
 });
 
+test("redact schwärzt GH_TOKEN=ghp_… sauber, ohne Rest des Platzhalters", () => {
+  assert.equal(redact("GH_TOKEN=ghp_0123456789abcdefghijABCDEF npm run dev"), "GH_TOKEN=[entfernt] npm run dev");
+});
+
 // ---------- Wer darf der Factory Anweisungen geben? ----------
 
 setFactoryLogin("alex");
@@ -418,6 +422,27 @@ test("Fehlerkommentar nach zweitem roten Stopp desselben Tickets sagt, dass es e
   assert.ok(r.failedComment.includes('Sub-Agent „Implement ticket #93“ (Ticket #93)'), r.failedComment);
   assert.ok(r.failedComment.includes("Ticket #93 wurde einmal neu versucht"), r.failedComment);
   assert.ok(r.failedComment.includes("`test`, `lint`"), r.failedComment);
+});
+
+test("Fehlerkommentar, wenn der Neuversuch ohne Stopp scheitert: nennt den einmaligen Neuversuch von Ticket #93 und den gestoppten Sub-Agent (#85)", async () => {
+  const stop = JSON.stringify({ subagent: "Implement ticket #93", ticket: 93, message: "stopping them", killed: true, grace_seconds: 120,
+    salvage: { result: "red", sha: null, failed: ["test"] }, retried: true, retried_ticket: 93, retry_exit: 3 });
+  const r = await finishRun("build", { "status.json": '{"status":"working"}', "subagent-stop.json": stop, "claude.jsonl": result() }, 3);
+  assert.equal(r.metric.status, "failed");
+  assert.ok(r.failedComment.includes('Sub-Agent „Implement ticket #93“ (Ticket #93)'), r.failedComment);
+  assert.ok(r.failedComment.includes("Ticket #93 wurde einmal neu versucht"), r.failedComment);
+  assert.ok(r.failedComment.includes("`test`"), r.failedComment);
+  assert.ok(r.failedComment.includes("Exit-Code 3"), r.failedComment);
+  assert.ok(!r.failedComment.includes("auch der Neuversuch wurde so gestoppt"), r.failedComment);
+});
+
+test("Fehlerkommentar, wenn im Neuversuch ein Sub-Agent ohne Ticketnummer gestoppt wird: nennt ihn und den Neuversuch von Ticket #93 (#85)", async () => {
+  const stop = JSON.stringify({ subagent: "Aufräumen", ticket: null, message: "stopping them", killed: true, grace_seconds: 120,
+    salvage: { result: "unhandled", sha: null, reason: "Ticketnummer des Sub-Agents unbekannt", failed: [] }, retried: true, retried_ticket: 93 });
+  const r = await finishRun("build", { "status.json": '{"status":"working"}', "subagent-stop.json": stop, "claude.jsonl": result() }, 75);
+  assert.ok(r.failedComment.includes("Sub-Agent „Aufräumen“"), r.failedComment);
+  assert.ok(r.failedComment.includes("Ticket #93 wurde einmal neu versucht"), r.failedComment);
+  assert.ok(r.failedComment.includes("im Neuversuch"), r.failedComment);
 });
 
 test("Fehlerkommentar nach Sub-Agent-Stopp ohne Neuversuch erwähnt keinen Neuversuch", async () => {

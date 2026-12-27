@@ -145,6 +145,33 @@ test("Stopp + rote Checks, Neuversuch wird wieder gestoppt und bleibt rot → Ex
   assert.equal(stop.retried, true);
 });
 
+test("Stopp + rote Checks, Neuversuch scheitert ohne Stopp → dessen Exit-Code, Stopp-Akte wieder da und als neu versucht markiert (#85)", () => {
+  const s = setup({ check: "test -f gibt-es-nicht", worktree: true, calls: [STOPPED_IN_WT, "exit 3", "true"] });
+  const r = s.run();
+  assert.equal(r.code, 3, r.out);
+  assert.equal(r.calls, 2);
+  const stop = JSON.parse(r.read("subagent-stop.json"));
+  assert.equal(stop.ticket, 93);
+  assert.equal(stop.killed, true);
+  assert.equal(stop.salvage.result, "red");
+  assert.equal(stop.retried, true);
+  assert.equal(stop.retried_ticket, 93);
+  assert.equal(stop.retry_exit, 3);
+});
+
+test("Stopp + rote Checks, im Neuversuch wird ein Sub-Agent ohne Ticketnummer gestoppt → Exit 75, Akte nennt das neu versuchte Ticket (#85)", () => {
+  const other = STOP.replace("Implement ticket #93", "Aufräumen");
+  const s = setup({ check: "test -f gibt-es-nicht", worktree: true, calls: [STOPPED_IN_WT, `echo '${other}' >&2; sleep 60`, "true"] });
+  const r = s.run();
+  assert.equal(r.code, 75, r.out);
+  assert.equal(r.calls, 2);
+  const stop = JSON.parse(r.read("subagent-stop.json"));
+  assert.equal(stop.subagent, "Aufräumen");
+  assert.equal(stop.ticket, null);
+  assert.equal(stop.retried, true);
+  assert.equal(stop.retried_ticket, 93);
+});
+
 test("Roter Stopp eines anderen Tickets während des Neuversuchs bekommt seinen eigenen Neuversuch (#85)", () => {
   const stop94 = STOP.replace("#93", "#94");
   const s = setup({ check: "test -f gibt-es-nicht", worktree: true, calls: [STOPPED_IN_WT, `echo '${stop94}' >&2; sleep 60`, "true"] });
@@ -176,4 +203,44 @@ test("Zweiter Stopp eines anderen Tickets im frischen Aufruf wird ebenso überno
   assert.match(subjects[0], /#94/);
   assert.match(subjects[1], /#93/);
   assert.equal(r.read("subagent-stops.jsonl").trim().split("\n").length, 2);
+});
+
+test("Info-Kommentar schwärzt GH_TOKEN=ghp_… im Namen des Sub-Agents sauber (gleiche Reihenfolge wie redact im Runner)", () => {
+  const stop = STOP.replace("#93", "#93 GH_TOKEN=ghp_0123456789abcdefghijABCDEF mit Token");
+  const s = setup({ check: "true", worktree: true, calls: [`echo fertig > "$WT/feature.txt"; echo '${stop}' >&2; sleep 60`, "true"] });
+  const r = s.run();
+  assert.equal(r.code, 0, r.out);
+  assert.ok(r.read("gh.comments").includes("„Implement ticket #93 GH_TOKEN=[entfernt] mit Token“"), r.read("gh.comments"));
+});
+
+test("Lokale Claude-Code-Dateien (.claude/settings.local.json) blockieren die Übernahme nicht und werden nicht committet", () => {
+  const local = `mkdir -p .claude "$WT/.claude"; echo '{}' > .claude/settings.local.json; echo '{}' > "$WT/.claude/settings.local.json"`;
+  const s = setup({ check: "test -f feature.txt", worktree: true, calls: [`${local}; ${STOPPED_IN_WT}`, "true"] });
+  const r = s.run();
+  assert.equal(r.code, 0, r.out);
+  assert.equal(r.origin().split("\n").length, 2, r.out);
+  assert.equal(s.git(["show", "--name-only", "--format=", "origin/factory/79"]), "feature.txt");
+});
+
+test("Direkt im Integrations-Checkout: neue Quelldateien werden committet, .claude/settings.local.json und .claude/worktrees/ nicht", () => {
+  const work = `mkdir -p src .claude/worktrees/x; echo fertig > feature.txt; echo neu > src/neu.txt; echo '{}' > .claude/settings.local.json; echo y > .claude/worktrees/x/y.txt`;
+  const s = setup({ check: "test -f feature.txt", calls: [`${work}; echo '${STOP}' >&2; sleep 60`, "true"] });
+  const r = s.run();
+  assert.equal(r.code, 0, r.out);
+  const files = s.git(["show", "--name-only", "--format=", "origin/factory/79"]).split("\n").sort();
+  assert.deepEqual(files, ["feature.txt", "src/neu.txt"]);
+});
+
+test("Push fehlgeschlagen: Commit und Merge werden zurückgenommen wie bei roten Checks, Stopp bleibt für den Runner", () => {
+  const s = setup({ check: "test -f feature.txt", worktree: true, calls: [`git remote set-url origin /gibt/es/nicht; ${STOPPED_IN_WT}`, "true"] });
+  const r = s.run();
+  assert.equal(r.code, 75, r.out);
+  assert.equal(r.calls, 1);
+  assert.equal(s.git(["log", "--oneline", "factory/79"]).split("\n").length, 1);
+  assert.equal(s.git(["log", "--oneline", "ticket/93"]).split("\n").length, 1);
+  assert.equal(s.git(["status", "--porcelain"], s.wt), "?? feature.txt");
+  const stop = JSON.parse(r.read("subagent-stop.json"));
+  assert.equal(stop.salvage.result, "unhandled");
+  assert.match(stop.salvage.reason, /Push/);
+  assert.equal(stop.salvage.sha, null);
 });

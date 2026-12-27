@@ -11,9 +11,11 @@
 # Rote Checks auf dem Stand des Tickets (#85): genau ein Neuversuch pro Ticket und Lauf. Ein frischer
 # /implement-spec-Aufruf bekommt den Hinweis, dass Ticket #N gestoppt wurde und welche Checks rot waren (und woran
 # der Sub-Agent hing); er soll das Ticket zuerst fertigstellen und dann mit den übrigen weitermachen. Die rote
-# Stopp-Akte wandert dafür nach subagent-stops.jsonl. Wird dasselbe Ticket im Neuversuch wieder gestoppt und bleibt
-# rot (oder ist der Stopp nicht zuzuordnen), endet der Schritt mit Exit 75; subagent-stop.json bekommt
-# retried: true, damit der Runner im Fehlerkommentar den einmaligen Neuversuch nennt. Kein dritter Versuch.
+# Stopp-Akte wandert dafür nach subagent-stops.jsonl. Scheitert der Neuversuch, endet der Schritt mit dem Exit-Code
+# des Neuversuchs (75 bei einem Stopp), kein dritter Versuch; subagent-stop.json bekommt retried: true und
+# retried_ticket: N, damit der Runner im Fehlerkommentar den einmaligen Neuversuch von Ticket #N nennt:
+#   - im Neuversuch wieder gestoppt (rot oder nicht zuzuordnen, z. B. Sub-Agent ohne Ticketnummer): die neue Stopp-Akte,
+#   - ohne Stopp gescheitert: die rote Stopp-Akte von Ticket #N kommt zurück, mit retry_exit = Exit-Code des Neuversuchs.
 # Ein roter Stopp eines anderen Tickets während des Neuversuchs zählt als erster Stopp dieses Tickets.
 #
 # Nicht zuzuordnender Stopp (factory-subagent-stop Exit 2): Exit 75 wie bisher, subagent-stop.json bleibt für den Runner.
@@ -28,7 +30,28 @@ MAX="${FACTORY_MAX_SUBAGENT_STOPS:-10}"
 export FACTORY_STEP="${FACTORY_STEP:-implement-spec}"
 
 STOP_FILE="$WORKDIR/subagent-stop.json"
-RETRIED=" " # Tickets, die in diesem Lauf schon einmal neu versucht wurden (" 93 94 ")
+declare -A RETRIED=() # Tickets, die in diesem Lauf schon einmal neu versucht wurden
+RETRYING=""           # Ticket, dessen Neuversuch der letzte Claude-Aufruf war
+RED_STOP=""           # dessen rote Stopp-Akte, falls der Neuversuch ohne Stopp scheitert
+
+# Frischer /implement-spec-Aufruf mit demselben Prompt und einem Hinweis der Factory
+call_with_hint() {
+  factory-claude "$PROMPT
+
+Hinweis der Factory: $1"; CODE=$?
+}
+
+# Schritt endet mit CODE. Nach einem Neuversuch nennt die Stopp-Akte das neu versuchte Ticket (siehe oben).
+fail() {
+  if [ -n "$RETRYING" ]; then
+    if [ "$(jq -r '.killed' "$STOP_FILE" 2>/dev/null)" = true ]; then
+      jq --argjson t "$RETRYING" '.retried = true | .retried_ticket = $t' "$STOP_FILE"
+    else
+      jq --argjson t "$RETRYING" --argjson c "$CODE" '.retried = true | .retried_ticket = $t | .retry_exit = $c' <<<"$RED_STOP"
+    fi > "$STOP_FILE.tmp" && mv "$STOP_FILE.tmp" "$STOP_FILE"
+  fi
+  exit "$CODE"
+}
 
 factory-claude "$PROMPT"; CODE=$?
 HANDLED=0
@@ -37,30 +60,29 @@ while [ $CODE -eq $STOP_EXIT ] && [ $HANDLED -lt "$MAX" ]; do
   TICKET=$(jq -r '.ticket // empty' "$STOP_FILE" 2>/dev/null)
   if [ $SALVAGE -ne 0 ]; then
     # Rot oder nicht zuzuordnen, und das Ticket hatte seinen Neuversuch schon: Lauf endet (Runner meldet failed)
-    if [ -n "$TICKET" ] && [[ "$RETRIED" == *" $TICKET "* ]]; then
-      jq '.retried = true' "$STOP_FILE" > "$STOP_FILE.tmp" && mv "$STOP_FILE.tmp" "$STOP_FILE"
+    if [ -n "$TICKET" ] && [ -n "${RETRIED[$TICKET]:-}" ]; then
       echo "[factory] Ticket #$TICKET wurde schon einmal neu versucht, kein weiterer Versuch" >&2
-      exit $CODE
+      RETRYING=$TICKET; fail
     fi
-    [ $SALVAGE -eq 1 ] || exit $CODE
+    [ $SALVAGE -eq 1 ] || fail
   else
     LAST=$(tail -n 1 "$WORKDIR/subagent-stops.jsonl")
     TICKET=$(jq -r '.ticket' <<<"$LAST")
   fi
   HANDLED=$((HANDLED + 1))
   if [ $SALVAGE -eq 1 ]; then
-    # Rote Checks: einmaliger Neuversuch für dieses Ticket
+    # Rote Checks: einmaliger Neuversuch für dieses Ticket; die rote Akte wandert in den Verlauf
     FAILED=$(jq -r '[.salvage.failed[]? | "`" + . + "`"] | join(", ")' "$STOP_FILE")
     CAUSE=$(jq -r '.cause.text // empty' "$STOP_FILE" | tr '\n' ' ')
-    jq -c . "$STOP_FILE" >> "$WORKDIR/subagent-stops.jsonl" && rm -f "$STOP_FILE"
-    RETRIED="$RETRIED$TICKET "
+    RED_STOP=$(jq -c . "$STOP_FILE")
+    echo "$RED_STOP" >> "$WORKDIR/subagent-stops.jsonl" && rm -f "$STOP_FILE"
+    RETRIED[$TICKET]=1; RETRYING=$TICKET
     echo "[factory] Neuversuch für Ticket #$TICKET nach Stopp des Sub-Agents mit roten Checks" >&2
-    factory-claude "$PROMPT
-
-Hinweis der Factory: Der Sub-Agent für Ticket #$TICKET wurde nach seinem letzten Turn gestoppt, und sein Stand hat die Checks aus .factory/setup.json nicht bestanden (rot: ${FAILED:-unbekannt}).${CAUSE:+ $CAUSE}
-Der Stand ist nicht committet. Stelle zuerst Ticket #$TICKET fertig, bis die Checks grün sind, und mach danach mit den übrigen offenen Tickets weiter (Entwurfs-PR wie gewohnt anlegen bzw. weiter nutzen). Warte nicht auf Hintergrundprozesse, die sich nicht selbst beenden (z. B. Watch-Modus oder Dev-Server). Das ist der einzige Neuversuch für dieses Ticket."; CODE=$?
+    call_with_hint "Der Sub-Agent für Ticket #$TICKET wurde nach seinem letzten Turn gestoppt, und sein Stand hat die Checks aus .factory/setup.json nicht bestanden (rot: ${FAILED:-unbekannt}).${CAUSE:+ $CAUSE}
+Der Stand ist nicht committet. Stelle zuerst Ticket #$TICKET fertig, bis die Checks grün sind, und mach danach mit den übrigen offenen Tickets weiter (Entwurfs-PR wie gewohnt anlegen bzw. weiter nutzen). Warte nicht auf Hintergrundprozesse, die sich nicht selbst beenden (z. B. Watch-Modus oder Dev-Server). Das ist der einzige Neuversuch für dieses Ticket."
     continue
   fi
+  RETRYING=""
   SHA=$(jq -r '.salvage.sha // empty' <<<"$LAST")
   if [ -n "$SHA" ]; then
     DONE="sein grüner Stand ist als ${SHA:0:7} auf $BRANCH committet und gepusht. Ticket #$TICKET gilt damit als umgesetzt, setze es nicht erneut um."
@@ -68,9 +90,8 @@ Der Stand ist nicht committet. Stelle zuerst Ticket #$TICKET fertig, bis die Che
     DONE="es gab keine uncommitteten Änderungen. Prüfe kurz, ob Ticket #$TICKET auf $BRANCH vollständig ist, und ergänze es nur, wenn etwas fehlt."
   fi
   echo "[factory] Frischer /implement-spec-Aufruf nach Stopp des Sub-Agents für Ticket #$TICKET" >&2
-  factory-claude "$PROMPT
-
-Hinweis der Factory: Der Sub-Agent für Ticket #$TICKET wurde nach seinem letzten Turn gestoppt; $DONE
-Mach mit den übrigen offenen Tickets weiter (Entwurfs-PR wie gewohnt anlegen bzw. weiter nutzen)."; CODE=$?
+  call_with_hint "Der Sub-Agent für Ticket #$TICKET wurde nach seinem letzten Turn gestoppt; $DONE
+Mach mit den übrigen offenen Tickets weiter (Entwurfs-PR wie gewohnt anlegen bzw. weiter nutzen)."
 done
-exit $CODE
+[ $CODE -eq 0 ] || fail
+exit 0

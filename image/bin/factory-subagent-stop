@@ -12,7 +12,7 @@
 #   1  Checks rot (result "red", .salvage.failed = Namen der roten Checks). Der Stand ist wieder wie vorher
 #      (Commits/Merge zurückgenommen); subagent-stop.json bleibt, der Runner meldet den Stopp wie bisher.
 #   2  nicht zuzuordnen (result "unhandled", .salvage.reason): keine Ticketnummer, Stand nicht eindeutig,
-#      Merge-Konflikt, Push fehlgeschlagen … subagent-stop.json bleibt.
+#      Merge-Konflikt, Push fehlgeschlagen … Der Stand ist wieder wie vorher (wie bei 1); subagent-stop.json bleibt.
 #
 # Annahmen zum Arbeitsstand (in dieser Reihenfolge):
 #   1. ein Git-Worktree auf dem Branch ticket/<n> oder ticket-<n> (so legen Sub-Agents ihre Ticket-Branches an),
@@ -29,10 +29,11 @@ STOP_FILE="$WORKDIR/subagent-stop.json"
 CHECK_DIR="$WORKDIR/subagent-stop-check"
 : "${REPO:?}" "${ISSUE:?}" "${BRANCH:?}"
 log() { echo "[factory] $*" >&2; }
-# Wie redact() im Runner: Zugangsdaten nie in Commits oder Kommentare
-redact() { sed -E -e 's/sk-ant-[A-Za-z0-9_-]+/[Zugangsdaten entfernt]/g' \
-  -e 's/\b(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/[Zugangsdaten entfernt]/g' \
-  -e 's/(CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY|GH_TOKEN|GITHUB_TOKEN)=[^[:space:]]+/\1=[entfernt]/g'; }
+# Wie redact() in factory-stuck-call.mjs (vom Runner genutzt), gleiche Muster und Reihenfolge: Zugangsdaten nie in
+# Commits oder Kommentare. Variablen zuerst, damit von "GH_TOKEN=ghp_…" kein Rest des Platzhalters stehen bleibt.
+redact() { sed -E -e 's/(CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY|GH_TOKEN|GITHUB_TOKEN)=[^[:space:]]+/\1=[entfernt]/g' \
+  -e 's/sk-ant-[A-Za-z0-9_-]+/[Zugangsdaten entfernt]/g' \
+  -e 's/\b(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/[Zugangsdaten entfernt]/g'; }
 
 [ -f "$STOP_FILE" ] || { log "Kein Sub-Agent-Stopp festgehalten"; exit 2; }
 TICKET=$(jq -r '.ticket // empty' "$STOP_FILE" 2>/dev/null)
@@ -56,11 +57,14 @@ cd "$REPO_DIR" || done_with 2 unhandled "" "Integrations-Checkout fehlt"
 MAIN=$(pwd -P)
 BASE=$(git rev-parse HEAD)
 WORKTREES=$(git worktree list --porcelain | awk '/^worktree /{p=substr($0,10); b=""} /^branch /{b=substr($0,8)} /^$/{print p "\t" b; p=""} END{if (p != "") print p "\t" b}')
-# Worktrees im Repo-Ordner (z. B. .claude/worktrees/…) sind keine Änderungen des Integrations-Checkouts:
-# lokal ausschließen (.git/info/exclude), damit sie weder als Änderung zählen noch mitcommittet werden.
+# Worktrees im Repo-Ordner (z. B. .claude/worktrees/…) und lokale Dateien von Claude Code (.claude/settings.local.json)
+# sind keine Änderungen des Tickets: lokal ausschließen (.git/info/exclude, gilt für alle Worktrees), damit sie weder
+# als Änderung zählen noch mitcommittet werden. Bereits versionierte Dateien betrifft das nicht.
 EXCLUDE=$(git rev-parse --git-path info/exclude); mkdir -p "$(dirname "$EXCLUDE")"
+exclude() { grep -qxF "$1" "$EXCLUDE" 2>/dev/null || echo "$1" >> "$EXCLUDE"; }
+exclude "/.claude/worktrees/"; exclude "/.claude/settings.local.json"
 while IFS=$'\t' read -r path _; do
-  case "$path" in "$MAIN"/*) rel="/${path#"$MAIN"/}/"; grep -qxF "$rel" "$EXCLUDE" 2>/dev/null || echo "$rel" >> "$EXCLUDE" ;; esac
+  case "$path" in "$MAIN"/*) exclude "/${path#"$MAIN"/}/" ;; esac
 done <<< "$WORKTREES"
 dirty() { [ -n "$(git -C "$1" status --porcelain)" ]; }
 # Hat dieser Worktree Arbeit, die noch nicht auf BRANCH ist?
@@ -115,7 +119,9 @@ if ! factory-verify --out "$CHECK_DIR" "$MAIN" > "$WORKDIR/subagent-stop-check.l
   done_with 1 red "" "Checks aus .factory/setup.json nicht grün" "$FAILED"
 fi
 
-git push -q -u origin "HEAD:refs/heads/$BRANCH" >/dev/null 2>&1 || done_with 2 unhandled "$NEW" "Push von $BRANCH fehlgeschlagen"
+if ! git push -q -u origin "HEAD:refs/heads/$BRANCH" >/dev/null 2>&1; then
+  rollback; done_with 2 unhandled "" "Push von $BRANCH fehlgeschlagen"
+fi
 
 # Info-Kommentar (kein Statuswechsel, daher nicht über factory-report)
 { echo "<!-- software-factory:info:${PHASE:-build} -->"

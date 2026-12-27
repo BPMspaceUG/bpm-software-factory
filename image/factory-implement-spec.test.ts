@@ -124,6 +124,8 @@ test("Stopp eines Sub-Agents ohne Ticketnummer, Claude Code beendet sich danach 
   const r = s.run();
   assert.equal(r.code, 0, r.out);
   assert.equal(r.calls, 1);
+  assert.equal(r.read("subagent-stop.json"), "");
+  assert.match(r.read("subagent-stops.jsonl"), /Aufräumen/);
 });
 
 test("Stopp-Akte aus einem früheren Schritt (z. B. /to-tickets) gilt nicht als Stopp dieses Aufrufs", () => {

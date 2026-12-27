@@ -24,7 +24,7 @@
 # Ausnahme: Claude Code hat sich nach dem Stopp eines Sub-Agents ohne Ticketnummer selbst mit 0 beendet; dann zählt
 # der Aufruf als erfolgreich (Exit 0) wie ohne Stopp.
 #
-# Exit-Code: der des letzten Claude-Aufrufs (75 = hängender Aufruf nach Sub-Agent-Stopp, nicht übernommen).
+# Exit-Code: der des letzten Claude-Aufrufs (75 = Aufruf nach Sub-Agent-Stopp ohne Erfolg beendet, nicht übernommen).
 set -uo pipefail
 
 PROMPT="${1:?Prompt fehlt}"
@@ -84,6 +84,8 @@ while [ $CODE -eq $STOP_EXIT ] && [ $HANDLED -lt "$MAX" ]; do
       RETRYING=$TICKET; fail
     fi
     if [ $SALVAGE -eq 2 ] && [ $SELF_ENDED -eq 1 ] && [ -z "$TICKET" ]; then
+      # Erledigt: Akte in den Verlauf, damit ein späterer Fehler nicht als dieser Stopp gemeldet wird
+      jq -c . "$STOP_FILE" >> "$WORKDIR/subagent-stops.jsonl" && rm -f "$STOP_FILE"
       echo "[factory] Sub-Agent ohne Ticketnummer gestoppt, Claude Code hat sich danach erfolgreich beendet" >&2; CODE=0; break
     fi
     [ $SALVAGE -eq 1 ] || fail

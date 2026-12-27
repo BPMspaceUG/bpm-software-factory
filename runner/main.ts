@@ -462,6 +462,9 @@ async function checkBuild(repo: string, issue: number, dir: string, prUrl?: stri
   return null;
 }
 
+/** Exit-Code von factory-claude/factory-implement-spec: Claude-Aufruf nach Sub-Agent-Stopp ohne Erfolg beendet */
+export const STOP_EXIT = 75;
+
 /** Von factory-claude festgehaltener Stopp eines Hintergrund-Sub-Agents (`subagent-stop.json` im Job-Ordner). */
 export type SubagentStop = {
   subagent?: string | null; ticket?: number | null; message?: string; killed?: boolean; grace_seconds?: number; step?: string | null;
@@ -484,9 +487,10 @@ export type SubagentStop = {
 export function subagentStopProblem(stop: SubagentStop): string {
   const who = stop.subagent ? `Der Sub-Agent „${stop.subagent}“${stop.ticket ? ` (Ticket #${stop.ticket})` : ""}` : "Ein Sub-Agent";
   const grace = stop.grace_seconds ? ` ${stop.grace_seconds} Sekunden` : "";
+  const exit = typeof stop.exit === "number" && stop.exit !== 0 ? ` (Exit-Code ${stop.exit})` : "";
   const after = stop.killed === true
     ? `Danach hat sich der Claude-Aufruf nicht beendet, der Job hat ihn nach${grace} Wartezeit abgebrochen.`
-    : `Danach hat sich der Claude-Aufruf selbst beendet${typeof stop.exit === "number" && stop.exit !== 0 ? ` (Exit-Code ${stop.exit})` : ""}, ohne dass der Schritt fertig war.`;
+    : `Danach hat sich der Claude-Aufruf selbst beendet${exit}, ohne dass der Schritt fertig war.`;
   const text = `${who} lief nach dem letzten Turn im Hintergrund weiter und wurde von Claude Code nach 10 Minuten gestoppt. ${after}`;
   if (!stop.retried) return text;
   // Gescheiterter einmaliger Neuversuch eines Tickets mit roten Checks (factory-implement-spec, #85)
@@ -533,7 +537,7 @@ async function finish(cfg: Config, c: Container, reason?: string) {
   // Claude-Aufruf nach Sub-Agent-Stopp ohne Erfolg beendet (factory-claude bzw. factory-implement-spec, Exit-Code 75):
   // vom Job beendet, weil er hing (killed: true), oder von Claude Code selbst
   const stop: SubagentStop | null = readJobJson(join(dir, "subagent-stop.json"), 20_000);
-  const stopped = !reason && c.exitCode !== 0 && !!stop && (stop.killed === true || c.exitCode === 75 || typeof stop.retry_exit === "number");
+  const stopped = !reason && c.exitCode !== 0 && !!stop && (stop.killed === true || c.exitCode === STOP_EXIT || typeof stop.retry_exit === "number");
   let problem = reason ?? (stopped ? redact(subagentStopProblem(stop)) : null);
   const cause = stopped ? redact(subagentStopCause(stop, tail)).replace(/\n/g, " ") : null;
   if (!problem && !(status.status && endStates[c.phase].includes(status.status))) problem = "Der Lauf hat kein Ergebnis gemeldet.";

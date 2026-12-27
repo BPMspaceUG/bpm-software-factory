@@ -186,7 +186,7 @@ jobs:
 - Die Agents arbeiten mit deinem GitHub-Login. Für mehr Trennung: eigener GitHub-Account für die Factory oder ein Fine-grained Token, der nur deine Factory-Repos erreicht.
 - Getestet: Ubuntu 24.04 auf Hostinger KVM 2, Next.js-Projekte. Weitere Stacks sind vorgesehen, aber noch nicht erprobt.
 
-Tests für den Runner: `node --test runner/main.test.ts runner/status.test.ts runner/sidecar.test.ts runner/verify-slots.test.ts image/verify-slots.test.ts` (Node 22.6+, ohne GitHub und Docker).
+Tests für den Runner: `node --test runner/main.test.ts runner/status.test.ts runner/sidecar.test.ts runner/verify-slots.test.ts image/verify-slots.test.ts image/verify-load-timeout.test.ts` (Node 22.6+, ohne GitHub und Docker).
 
 ## Lizenz
 

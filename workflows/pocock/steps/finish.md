@@ -5,6 +5,8 @@ Die Umsetzung ist fertig. Jetzt die Belege, dann die Meldung.
 1. `factory-report verifying "Pflicht-Checks und Pull Request"`
 2. Stelle sicher, dass alles committet und `factory/$ISSUE` gepusht ist. Dann `factory-verify` im Repo-Ordner.
    - Rot: Fehler beheben, committen, pushen, erneut `factory-verify` (höchstens drei Runden). Bleibt es rot: `factory-report failed "<was nicht grün wird und warum>"` und beenden.
+   - Exit 3 (**Last-Timeout**, `"loadTimeout": true` in `verify.json`: rot nur durch Test-Timeouts bei überlastetem Host): keine Fix-Runde. Code nicht ändern, `factory-verify` erneut ausführen (es wartet selbst, bis die Last sinkt). Nach drei Last-Timeouts in Folge: `factory-report failed "Checks rot nur durch Timeouts unter hoher Host-Last (Load … auf … Kernen)"` mit Load und Kernzahl aus `/work/verify.md`.
+   - Exit 75 („Zeitlimit beim Warten auf einen Verify-Slot“): Es wurde nichts geprüft, keine rote Runde. `factory-verify` einfach erneut starten.
 3. Bei sichtbaren Änderungen: App starten (`.factory/setup.json` → `dev`, freier Port, PID merken, danach stoppen) und Screenshots mit `factory-screenshot`.
 4. PR-Text aktualisieren (Skill `pr`: Summary, Evidence, Merge Danger). Ergänze die Checks aus `/work/verify.md`, die Screenshots und eine Zeile „Spec: #$ISSUE“. Behalte `Closes #…` für Spec und Tickets.
 5. PR als bereit markieren: `gh pr ready <url>`.

@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -97,4 +97,50 @@ test("Ohne Slot-Ordner (von Hand, alter Runner) läuft factory-verify ohne Warte
     assert.equal(r.code, 0, r.out);
     assert.doesNotMatch(r.out, /Verify-Slot/);
   }
+});
+
+test("Hintergrundprozess eines Checks hält den Slot nicht fest", async () => {
+  const slots = tmp();
+  const pidFile = join(tmp(), "pid");
+  const env = { FACTORY_VERIFY_SLOTS_DIR: slots, FACTORY_VERIFY_SLOTS: "1", FACTORY_VERIFY_SLOT_TIMEOUT: "2" };
+  // Check lässt einen Prozess zurück (z. B. einen vergessenen Dev-Server)
+  const first = await startVerify(workWith({ test: `sleep 20 >/dev/null 2>&1 </dev/null & echo $! > ${pidFile}` }), env).done;
+  try {
+    assert.equal(first.code, 0, first.out);
+    const r = await startVerify(workWith({ test: "true" }), env).done;
+    assert.equal(r.code, 0, r.out);
+  } finally {
+    try { process.kill(Number(readFileSync(pidFile, "utf8").trim()), "SIGKILL"); } catch {}
+  }
+});
+
+test("Während factory-verify auf sinkende Last wartet, ist der Slot frei", async () => {
+  const slots = tmp();
+  const log = join(tmp(), "log");
+  const loadFile = join(tmp(), "loadavg");
+  writeFileSync(loadFile, "34 34 34 3/900 1\n");
+  const env = {
+    FACTORY_VERIFY_SLOTS_DIR: slots, FACTORY_VERIFY_SLOTS: "1", FACTORY_VERIFY_SLOT_TIMEOUT: "3",
+    FACTORY_LOADAVG_FILE: loadFile, FACTORY_HOST_CPUS: "8",
+    FACTORY_VERIFY_LOAD_RETRIES: "1", FACTORY_LOAD_WAIT_MAX: "6", FACTORY_LOAD_WAIT_POLL: "0.1",
+  };
+  const a = startVerify(workWith({ test: `echo ran >> ${log}; echo "Error: Test timed out in 30000ms."; exit 1` }), env);
+  for (let i = 0; i < 50 && !existsSync(log); i++) await new Promise((r) => setTimeout(r, 100));
+  const b = await startVerify(workWith({ test: "true" }), env).done;
+  assert.equal(b.code, 0, b.out);
+  const ra = await a.done;
+  assert.equal(ra.code, 3, ra.out);
+  assert.equal(readFileSync(log, "utf8").trim().split("\n").length, 2, "Wiederholung nach dem Warten");
+});
+
+test("Slot-Ordner nicht beschreibbar: factory-verify prüft ohne Slots statt bis zum Zeitlimit zu warten", async () => {
+  const slots = tmp();
+  chmodSync(slots, 0o555);
+  try {
+    const started = Date.now();
+    const r = await startVerify(workWith({ test: "true" }), { FACTORY_VERIFY_SLOTS_DIR: slots, FACTORY_VERIFY_SLOTS: "2", FACTORY_VERIFY_SLOT_TIMEOUT: "20" }).done;
+    assert.equal(r.code, 0, r.out);
+    assert.ok(Date.now() - started < 5_000, `${Date.now() - started} ms`);
+    assert.match(r.out, /ohne Verify-Slot/);
+  } finally { chmodSync(slots, 0o755); }
 });

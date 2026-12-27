@@ -408,7 +408,7 @@ async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mod
   const dir = jobDir(cfg, repo, issue.number);
   mkdirSync(dir, { recursive: true });
   chownSync(dir, CONTAINER_UID, CONTAINER_UID);
-  for (const f of ["status.json", "verify.json", "verify.md"]) rmSync(join(dir, f), { force: true });
+  for (const f of ["status.json", "verify.json", "verify.md", "subagent-stop.json"]) rmSync(join(dir, f), { force: true });
   writeJobFile(join(dir, "prompt.md"), buildPrompt(cfg, repo, issue, phase, mode, prUrl, extra));
 
   if (phase === "check" && !issue.comments.some((c) => isFactoryComment(c) && c.body.includes(`${MARK}claimed`))) {
@@ -460,6 +460,17 @@ async function checkBuild(repo: string, issue: number, dir: string, prUrl?: stri
   return null;
 }
 
+/** Von factory-claude festgehaltener Stopp eines Hintergrund-Sub-Agents (`subagent-stop.json` im Job-Ordner). */
+export type SubagentStop = { subagent?: string | null; ticket?: number | null; message?: string; killed?: boolean; grace_seconds?: number; step?: string | null };
+
+/** Grund für den Fehlerkommentar, wenn der Job einen nach der Stopp-Meldung hängenden Claude-Aufruf beendet hat. */
+export function subagentStopProblem(stop: SubagentStop): string {
+  const who = stop.subagent ? `Der Sub-Agent „${stop.subagent}“${stop.ticket ? ` (Ticket #${stop.ticket})` : ""}` : "Ein Sub-Agent";
+  const grace = stop.grace_seconds ? ` ${stop.grace_seconds} Sekunden` : "";
+  return `${who} lief nach dem letzten Turn im Hintergrund weiter und wurde von Claude Code nach 10 Minuten gestoppt. ` +
+    `Danach hat sich der Claude-Aufruf nicht beendet, der Job hat ihn nach${grace} Wartezeit abgebrochen.`;
+}
+
 /** Wertet einen beendeten Container aus und räumt ihn weg. `reason` = Grund, warum der Runner ihn beendet hat. */
 async function finish(cfg: Config, c: Container, reason?: string) {
   const dir = jobDir(cfg, c.repo, c.issue);
@@ -473,7 +484,10 @@ async function finish(cfg: Config, c: Container, reason?: string) {
     build: ["accepting", "question", "failed"],
     accept: ["review", "working", "question", "failed"], // working = Rückgabe an die Entwicklung
   };
-  let problem = reason ?? null;
+  // Hängender Aufruf nach Sub-Agent-Stopp, vom Job selbst beendet (factory-claude, Exit-Code 75)
+  const stop: SubagentStop | null = readJobJson(join(dir, "subagent-stop.json"), 20_000);
+  const stopped = !reason && c.exitCode !== 0 && stop?.killed === true;
+  let problem = reason ?? (stopped ? redact(subagentStopProblem(stop)) : null);
   if (!problem && !(status.status && endStates[c.phase].includes(status.status))) problem = "Der Lauf hat kein Ergebnis gemeldet.";
   if (!problem && (c.exitCode !== 0 || result.is_error)) problem = `Claude Code wurde mit einem Fehler beendet (Exit-Code ${c.exitCode}).`;
   if (!problem && c.phase === "build" && status.status === "accepting") problem = await checkBuild(c.repo, c.issue, dir, status.pr);
@@ -508,7 +522,7 @@ async function finish(cfg: Config, c: Container, reason?: string) {
   if (ended) {
     setState(cfg, c.repo, c.issue, {});
   } else {
-    let detail = typeof result.result === "string" ? result.result.slice(-1500) : "";
+    let detail = stopped ? String(stop.message ?? "").slice(-1500) : typeof result.result === "string" ? result.result.slice(-1500) : "";
     if (!detail) detail = errTail.slice(-800);
     detail = redact(detail).replace(/```/g, "'''").trim();
     const issue = JSON.parse(await gh(["issue", "view", String(c.issue), "-R", c.repo, "--json", "number,title,body,url,labels,comments"]));

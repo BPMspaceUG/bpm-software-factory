@@ -382,6 +382,26 @@ test("Zeitüberschreitung wird als Fehlschlag mit Grund erfasst", async () => {
   assert.ok(r.failedComment.includes("Zeitlimit"));
 });
 
+test("Vom Job beendeter Aufruf nach Sub-Agent-Stopp: Fehlerkommentar nennt den Sub-Agent und das Ticket (#83)", async () => {
+  const message = 'Background tasks still running 10m after the last turn (subagent "Implement ticket #93"); stopping them.';
+  const stop = JSON.stringify({ subagent: "Implement ticket #93", ticket: 93, message, killed: true, grace_seconds: 120, step: "implement-spec" });
+  const r = await finishRun("build", { "status.json": '{"status":"working","step":"implementing"}', "subagent-stop.json": stop,
+    "claude.jsonl": result({ result: "Tickets zerlegt" }) }, 75);
+  assert.equal(r.metric.status, "failed");
+  assert.ok(r.failedComment.includes('Sub-Agent „Implement ticket #93“ (Ticket #93)'), r.failedComment);
+  assert.ok(r.failedComment.includes("120 Sekunden"));
+  assert.ok(r.failedComment.includes(message));
+  assert.ok(!r.failedComment.includes("Tickets zerlegt"));
+});
+
+test("Festgehaltener Stopp, nach dem sich Claude Code selbst beendet hat, ändert die Auswertung nicht", async () => {
+  const verify = JSON.stringify({ sha: headSha, ok: true, results: [{ name: "lint", exit: 0 }] });
+  const stop = JSON.stringify({ subagent: "Implement ticket #93", ticket: 93, message: "x", killed: false });
+  const r = await finishRun("build", { "status.json": '{"status":"accepting","pr":"https://x/pull/1"}', "verify.json": verify,
+    "subagent-stop.json": stop, "claude.jsonl": result() });
+  assert.equal(r.metric.status, "accepting");
+});
+
 test("Fehlerkommentar enthält keine Server-Dateien und keine Tokens", async () => {
   const config = cfg();
   const secret = join(config.dataDir, "secrets.env");

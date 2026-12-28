@@ -182,14 +182,14 @@ jobs:
 Eine Spec in `features/` nützt nur, wenn ein `factory`-Issue sie umsetzt. Der Check meldet Specs, bei denen das vergessen wurde: offene Einträge in `features/INDEX.md` (Status nicht `Done`, `Closed …` oder `Merged into …`), die kein Issue mit Label `factory` nennt und deren `**Erstellt:**`-Datum in der `spec.md` älter als der Schwellwert ist.
 
 - **Treffer-Regel:** Die ganze ID muss im Titel oder Body eines `factory`-Issues stehen (offen oder geschlossen). `SF-1` passt nicht auf `SF-14`. Erwähnungen in Kommentaren zählen nicht.
-- Fehlt die `**Erstellt:**`-Zeile, wird die Spec mit „Alter unbekannt“ gemeldet. Fehlt der Ordner aus INDEX.md, gibt es nur eine `Hinweis:`-Zeile, ohne Einfluss auf den Exit-Code.
+- Fehlt die `spec.md` oder ihre `**Erstellt:**`-Zeile, wird die Spec mit „Alter unbekannt“ gemeldet. Fehlt der Ordner aus INDEX.md, gibt es nur eine `Hinweis:`-Zeile, ohne Einfluss auf den Exit-Code.
 
 ```bash
 node scripts/check-orphaned-specs.ts                       # Standard: 48 h
 node scripts/check-orphaned-specs.ts --threshold-hours 0   # jede offene Spec ohne Issue, egal wie alt
 ```
 
-Weitere Optionen: `--features-dir <pfad>` (anderer features-Ordner), `--repo <owner/name>` (Standard: `origin`-Remote).
+Weitere Optionen: `--features-dir <pfad>` (anderer features-Ordner), `--repo <owner/name>` (Standard: GitHub-`origin`-Remote; ist keiner ermittelbar, bricht der Check mit Exit 2 ab). Liefert die Suche so viele Treffer wie ihr Limit (1000), bricht er ebenfalls mit Exit 2 ab, statt womöglich falsch „verwaist“ zu melden.
 
 Exit-Code: `0` = nichts gefunden, `1` = mindestens eine verwaiste Spec, `2` = Fehler (`gh`, Aufruf, INDEX.md).
 

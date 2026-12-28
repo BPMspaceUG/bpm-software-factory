@@ -11,12 +11,13 @@ import { join } from "node:path";
 const SCRIPT = join(import.meta.dirname, "check-orphaned-specs.ts");
 const NOW = "2026-12-28T12:00:00Z";
 
-type Entry = { id: string; title: string; status: string; folder?: string; erstellt?: string | null; noFolder?: boolean };
+type Entry = { id: string; title: string; status: string; folder?: string; erstellt?: string | null; noFolder?: boolean; noSpec?: boolean };
 type Issue = { number: number; title: string; body: string };
 
 // Baut einen Fixture-features-Ordner und einen gh-Stub. hits: Treffer der gh-Vorauswahl pro ID.
-// ghScript ersetzt den Stub komplett (z. B. für Fehlerfälle).
-function run(entries: Entry[], hits: Record<string, Issue[]> = {}, opts: { args?: string[]; ghScript?: string; beforeRun?: (featuresDir: string) => void } = {}) {
+// ghScript ersetzt den Stub komplett (z. B. für Fehlerfälle). repo: Wert für --repo (Standard test/repo),
+// null = kein --repo (Fixture hat kein origin, außer beforeRun legt eines an).
+function run(entries: Entry[], hits: Record<string, Issue[]> = {}, opts: { args?: string[]; ghScript?: string; beforeRun?: (featuresDir: string) => void; repo?: string | null } = {}) {
   const d = mkdtempSync(join(tmpdir(), "sf-orphan-"));
   const features = join(d, "features");
   mkdirSync(features);
@@ -25,7 +26,7 @@ function run(entries: Entry[], hits: Record<string, Issue[]> = {}, opts: { args?
     if (!e.noFolder) {
       mkdirSync(join(features, folder));
       const erstellt = e.erstellt === undefined ? "2026-12-01" : e.erstellt;
-      writeFileSync(join(features, folder, "spec.md"),
+      if (!e.noSpec) writeFileSync(join(features, folder, "spec.md"),
         `# ${e.id}: ${e.title}\n\n**Status:** ${e.status}\n${erstellt === null ? "" : `**Erstellt:** ${erstellt}\n`}\n## User Stories\n`);
     }
     return `| ${e.id} | ${e.title} | ${e.status} | features/${folder}/ |`;
@@ -51,7 +52,8 @@ if [ -f "${hitsDir}/$id.json" ]; then cat "${hitsDir}/$id.json"; else echo '[]';
   chmodSync(join(bin, "gh"), 0o755);
   opts.beforeRun?.(features);
 
-  const r = spawnSync(process.execPath, [SCRIPT, "--features-dir", features, ...(opts.args ?? [])], {
+  const r = spawnSync(process.execPath, [SCRIPT, "--features-dir", features,
+    ...(opts.repo === null ? [] : ["--repo", opts.repo ?? "test/repo"]), ...(opts.args ?? [])], {
     env: { PATH: `${bin}:/usr/bin:/bin`, SF_CHECK_NOW: NOW },
   });
   let calls: string[] = [];
@@ -81,7 +83,7 @@ test("Done, Closed … und Merged into … werden übersprungen, alle anderen ge
   assert.match(r.out, /SF-5\s+In Arbeit/);
 });
 
-test("gh-Suche nutzt Label factory, title,body, alle Zustände und JSON mit title/body", () => {
+test("gh-Suche nutzt Label factory, title,body, alle Zustände und JSON nur mit title/body", () => {
   const r = run([{ id: "SF-7", title: "Sieben", status: "Planned" }]);
   assert.equal(r.calls.length, 1);
   const c = r.calls[0];
@@ -89,7 +91,7 @@ test("gh-Suche nutzt Label factory, title,body, alle Zustände und JSON mit titl
   assert.match(c, /--label factory/);
   assert.match(c, /--search SF-7 in:title,body/);
   assert.match(c, /--state all/);
-  assert.match(c, /--json number,title,body/);
+  assert.match(c, /--json title,body /);
 });
 
 test("Repo kommt aus dem origin-Remote des features-Ordners (nicht gh-Default, der upstream nehmen kann); --repo gewinnt", () => {
@@ -100,11 +102,32 @@ test("Repo kommt aus dem origin-Remote des features-Ordners (nicht gh-Default, d
     spawnSync("git", ["-C", root, "remote", "add", "upstream", "https://github.com/fremd/fork.git"]);
     spawnSync("git", ["-C", root, "remote", "add", "origin", "git@github.com:acme/widgets.git"]);
   };
-  const r = run(entries, {}, { beforeRun: gitInit });
+  const r = run(entries, {}, { beforeRun: gitInit, repo: null });
   assert.match(r.calls[0], /-R acme\/widgets$/);
-  const r2 = run(entries, {}, { beforeRun: gitInit, args: ["--repo", "other/thing"] });
+  const r2 = run(entries, {}, { beforeRun: gitInit, repo: "other/thing" });
   assert.match(r2.calls[0], /-R other\/thing$/);
   assert.doesNotMatch(r2.calls[0], /acme/);
+});
+
+test("kein GitHub-origin und kein --repo → Exit 2 mit Hinweis auf --repo, kein stiller gh-Default", () => {
+  const r = run([{ id: "SF-7", title: "Sieben", status: "Planned" }], {}, { repo: null });
+  assert.equal(r.code, 2, r.out);
+  assert.match(r.err, /origin/);
+  assert.match(r.err, /--repo/);
+  assert.equal(r.calls.length, 0);
+});
+
+test("origin ist kein GitHub-Remote und kein --repo → Exit 2", () => {
+  const r = run([{ id: "SF-7", title: "Sieben", status: "Planned" }], {}, {
+    repo: null,
+    beforeRun: (features) => {
+      const root = join(features, "..");
+      spawnSync("git", ["init", "-q", root]);
+      spawnSync("git", ["-C", root, "remote", "add", "origin", "https://gitlab.com/acme/widgets.git"]);
+    },
+  });
+  assert.equal(r.code, 2, r.out);
+  assert.match(r.err, /--repo/);
 });
 
 test("offener Eintrag ohne Issue erscheint mit ID, Titel und Alter, Exit 1 (AK-2, AK-7)", () => {
@@ -176,6 +199,26 @@ test("gh scheitert (kein Login/Netz) → klare Meldung, Exit 2, kein 'nichts gef
   assert.doesNotMatch(r.out, /keine verwaisten/i);
 });
 
+test("gh-Suche fragt mindestens 1000 Treffer ab", () => {
+  const r = run([{ id: "SF-7", title: "Sieben", status: "Planned" }]);
+  const limit = Number(r.calls[0].match(/--limit (\d+)/)?.[1]);
+  assert.ok(limit >= 1000, r.calls[0]);
+});
+
+test("Trefferzahl erreicht --limit (Ergebnis evtl. abgeschnitten) → Exit 2 statt falschem 'verwaist'", () => {
+  // Stub liefert genau so viele Treffer wie angefragt, keiner nennt SF-1.
+  const ghScript = `
+lim=0; prev=""
+for a in "$@"; do [ "$prev" = "--limit" ] && lim="$a"; prev="$a"; done
+printf '['; for ((i=1;i<=lim;i++)); do [ $i -gt 1 ] && printf ','; printf '{"number":%d,"title":"SF-10: x","body":""}' $i; done; printf ']'
+`;
+  const r = run([{ id: "SF-1", title: "Eins", status: "Planned" }], {}, { ghScript });
+  assert.equal(r.code, 2, r.out);
+  assert.match(r.err, /SF-1/);
+  assert.match(r.err, /Limit/i);
+  assert.doesNotMatch(r.out, /verwaist/);
+});
+
 test("gh liefert kein JSON → Exit 2", () => {
   const r = run([{ id: "SF-1", title: "Eins", status: "Planned" }], {}, { ghScript: "echo 'kaputt'" });
   assert.equal(r.code, 2);
@@ -197,4 +240,11 @@ test("Spec ohne **Erstellt:**-Zeile → 'Alter unbekannt' statt Zahl (EC-2)", ()
   assert.equal(r.code, 1, r.err);
   assert.match(r.out, /SF-1\s+Ohne Datum.*Alter unbekannt/);
   assert.doesNotMatch(r.out, /SF-1 .*\d+ (h|Tage)/);
+});
+
+test("Ordner ohne spec.md → Fund 'Alter unbekannt (keine spec.md)', nicht 'keine **Erstellt:**-Zeile' (EC-2)", () => {
+  const r = run([{ id: "SF-1", title: "Leer", status: "Planned", noSpec: true }]);
+  assert.equal(r.code, 1, r.err);
+  assert.match(r.out, /SF-1\s+Leer.*Alter unbekannt \(keine spec\.md\)/);
+  assert.doesNotMatch(r.out, /Erstellt/);
 });

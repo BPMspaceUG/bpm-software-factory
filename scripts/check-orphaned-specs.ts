@@ -5,7 +5,8 @@
 //   node scripts/check-orphaned-specs.ts --threshold-hours 24  anderer Schwellwert
 //   --features-dir <pfad>   anderer features-Ordner (INDEX.md darin)
 //   --repo <owner/name>     Repo für `gh -R`; Standard: origin-Remote des Git-Repos um den features-Ordner
-//                           (nicht gh's eigene Wahl, die bei einem zusätzlichen `upstream`-Remote den Fork-Ursprung nimmt)
+//                           (nicht gh's eigene Wahl, die bei einem zusätzlichen `upstream`-Remote den Fork-Ursprung nimmt).
+//                           Ohne GitHub-origin und ohne --repo: Exit 2.
 //   SF_CHECK_NOW=<ISO-Zeit> "jetzt" fest vorgeben (für Tests)
 //
 // Exit-Code: 0 = nichts gefunden, 1 = mindestens ein Fund, 2 = Fehler (gh, Aufruf, INDEX.md).
@@ -15,7 +16,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { basename, join } from "node:path";
 
 type Entry = { id: string; title: string; status: string; folder: string };
-type Issue = { number: number; title: string; body: string };
+type Issue = { title: string; body: string };
 
 function fail(msg: string): never {
   console.error(`Fehler: ${msg}`);
@@ -54,9 +55,12 @@ const isOpen = (status: string) => !(status === "Done" || status.startsWith("Clo
 // Ganze ID: SF-1 darf nicht auf SF-14 oder SF-10 passen (und nicht auf XSF-1).
 const mentions = (text: string, id: string) => new RegExp(`(?<![A-Za-z0-9-])${id}(?![0-9])`).test(text ?? "");
 
-function findIssues(id: string, repo?: string): Issue[] {
+// Die Vorauswahl ist breit (SF-1 trifft auch SF-10 … SF-19); bei vollem Limit lieber abbrechen als falsch melden.
+const SEARCH_LIMIT = 1000;
+
+function findIssues(id: string, repo: string): Issue[] {
   const args = ["issue", "list", "--label", "factory", "--search", `${id} in:title,body`, "--state", "all",
-    "--json", "number,title,body", "--limit", "100", ...(repo ? ["-R", repo] : [])];
+    "--json", "title,body", "--limit", String(SEARCH_LIMIT), "-R", repo];
   let out: string;
   try {
     out = execFileSync("gh", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
@@ -67,6 +71,10 @@ function findIssues(id: string, repo?: string): Issue[] {
   try {
     const list = JSON.parse(out);
     if (!Array.isArray(list)) throw new Error("keine Liste");
+    if (list.length >= SEARCH_LIMIT) {
+      fail(`gh-Suche für ${id} lieferte ${list.length} Treffer = Limit ${SEARCH_LIMIT}; Ergebnis evtl. abgeschnitten, ` +
+        `"verwaist" wäre nicht verlässlich — SEARCH_LIMIT in scripts/check-orphaned-specs.ts erhöhen`);
+    }
     return list;
   } catch {
     fail(`gh lieferte für ${id} keine gültige JSON-Liste: ${out.slice(0, 200)}`);
@@ -75,7 +83,6 @@ function findIssues(id: string, repo?: string): Issue[] {
 
 // Erstes YYYY-MM-DD auf der **Erstellt:**-Zeile; Zusätze wie "(überarbeitet …)" werden ignoriert.
 function createdAt(specFile: string): number | null {
-  if (!existsSync(specFile)) return null;
   const line = readFileSync(specFile, "utf8").split("\n").find((l) => l.includes("**Erstellt:**"));
   const m = line?.match(/\d{4}-\d{2}-\d{2}/);
   if (!m) return null;
@@ -99,7 +106,8 @@ function originRepo(dir: string): string | null {
 }
 
 const opts = parseArgs(process.argv.slice(2));
-opts.repo ??= originRepo(opts.featuresDir) ?? undefined;
+const repo = opts.repo ?? originRepo(opts.featuresDir)
+  ?? fail(`kein GitHub-origin-Remote für ${opts.featuresDir} ermittelbar — bitte --repo <owner/name> angeben`);
 const now = process.env.SF_CHECK_NOW ? Date.parse(process.env.SF_CHECK_NOW) : Date.now();
 if (Number.isNaN(now)) fail(`SF_CHECK_NOW ist keine gültige Zeit: "${process.env.SF_CHECK_NOW}"`);
 
@@ -111,8 +119,10 @@ for (const e of readIndex(opts.featuresDir).filter((x) => isOpen(x.status))) {
     notices.push(`Hinweis: ${e.id} (${e.title}): Ordner ${dir} fehlt — Eintrag in INDEX.md prüfen.`);
     continue;
   }
-  if (findIssues(e.id, opts.repo).some((i) => mentions(i.title, e.id) || mentions(i.body, e.id))) continue;
-  const created = createdAt(join(dir, "spec.md"));
+  if (findIssues(e.id, repo).some((i) => mentions(i.title, e.id) || mentions(i.body, e.id))) continue;
+  const specFile = join(dir, "spec.md");
+  if (!existsSync(specFile)) { findings.push(`${e.id}  ${e.title}  — Alter unbekannt (keine spec.md)`); continue; }
+  const created = createdAt(specFile);
   if (created === null) { findings.push(`${e.id}  ${e.title}  — Alter unbekannt (keine **Erstellt:**-Zeile)`); continue; }
   const hours = (now - created) / 3600000;
   if (hours > opts.thresholdHours) findings.push(`${e.id}  ${e.title}  — ${formatAge(hours)} alt`);

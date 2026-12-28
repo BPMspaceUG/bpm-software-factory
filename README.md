@@ -175,6 +175,26 @@ jobs:
 
 **Harte Regel: nur private Repos.** Nur private Repos dürfen auf den self-hosted Runner umgestellt werden. Keine öffentlichen Repos, keine Jobs aus Fork-PRs. Grund: Ein Workflow-Job führt beliebigen Code aus dem Repo bzw. dem PR auf dem Factory-Rechner aus. Bei öffentlichen Repos oder Fork-PRs könnte jeder Fremde so Code auf dem Rechner starten und an dessen Daten und Netz kommen. Die Regel wird nicht technisch erzwungen. Wer umstellt, ist dafür verantwortlich, dass das Repo privat ist.
 
+## Wartung
+
+### Verwaiste Specs ohne Factory-Issue (`scripts/check-orphaned-specs.ts`)
+
+Eine Spec in `features/` nützt nur, wenn ein `factory`-Issue sie umsetzt. Der Check meldet Specs, bei denen das vergessen wurde: offene Einträge in `features/INDEX.md` (Status nicht `Done`, `Closed …` oder `Merged into …`), die kein Issue mit Label `factory` nennt und deren `**Erstellt:**`-Datum in der `spec.md` älter als der Schwellwert ist.
+
+- **Treffer-Regel:** Die ganze ID muss im Titel oder Body eines `factory`-Issues stehen (offen oder geschlossen). `SF-1` passt nicht auf `SF-14`. Erwähnungen in Kommentaren zählen nicht.
+- Fehlt die `**Erstellt:**`-Zeile, wird die Spec mit „Alter unbekannt“ gemeldet. Fehlt der Ordner aus INDEX.md, gibt es nur eine `Hinweis:`-Zeile, ohne Einfluss auf den Exit-Code.
+
+```bash
+node scripts/check-orphaned-specs.ts                       # Standard: 48 h
+node scripts/check-orphaned-specs.ts --threshold-hours 0   # jede offene Spec ohne Issue, egal wie alt
+```
+
+Weitere Optionen: `--features-dir <pfad>` (anderer features-Ordner), `--repo <owner/name>` (Standard: `origin`-Remote).
+
+Exit-Code: `0` = nichts gefunden, `1` = mindestens eine verwaiste Spec, `2` = Fehler (`gh`, Aufruf, INDEX.md).
+
+Der Check fragt GitHub live über `gh` ab (Login nötig) und steht deshalb bewusst nicht in `.factory/setup.json`. Seine Tests (`scripts/check-orphaned-specs.test.ts`) laufen mit einem `gh`-Stub offline und stehen dort.
+
 ## Sicherheit und Grenzen (Version 0.1)
 
 - Jeder Lauf hat einen eigenen Container mit Speicher- und Prozesslimit. Standard: zwei Agent-Läufe gleichzeitig (`maxParallel: 2`), passend zu 8 GB RAM.

@@ -21,11 +21,13 @@ The checks the Factory runs are defined in `.factory/setup.json` (source of trut
 
 ```bash
 # unit tests (Node's built-in runner, runs .ts directly)
-node --test runner/main.test.ts runner/status.test.ts runner/sidecar.test.ts scripts/add-repo.test.ts scripts/fill-tailnet-host.test.ts
+node --test runner/main.test.ts runner/status.test.ts runner/sidecar.test.ts scripts/add-repo.test.ts scripts/fill-tailnet-host.test.ts scripts/check-orphaned-specs.test.ts
 
 # shell syntax
 for f in setup.sh scripts/*.sh image/*.sh image/bin/factory-report image/bin/factory-screenshot image/bin/factory-verify; do bash -n "$f" || exit 1; done
 ```
+
+Orphaned-spec check: `node scripts/check-orphaned-specs.ts` (needs live `gh`, so deliberately not in `.factory/setup.json`; its stub tests are). See README "Wartung".
 
 Server install is `./setup.sh`; the runner runs as the systemd unit in `deploy/software-factory.service`.
 

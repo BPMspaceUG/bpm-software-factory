@@ -8,6 +8,7 @@ import {
   rmSync, statSync, writeFileSync, writeSync, chownSync,
 } from "node:fs";
 import { execFileSync } from "node:child_process";
+import { availableParallelism } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -33,6 +34,10 @@ export type Config = {
   /** CPU-Grenze pro Agent-Container (docker --cpus, z. B. 1.5). Lässt Reserve für CI-Jobs auf einem self-hosted Runner.
    *  Standard: keine Grenze (wie bisher). Ungültige Werte werden mit Log-Eintrag ignoriert. */
   containerCpus?: number;
+  /** Wie viele factory-verify-Läufe gleichzeitig ihre Checks ausführen, hostweit über alle Job-Container und Repos (#81).
+   *  Weitere Läufe warten auf einen freien Verify-Slot. Standard: aus den Kernen des Hosts und containerCpus abgeleitet
+   *  (defaultVerifySlots). Ungültige Werte werden mit Log-Eintrag ignoriert. */
+  maxParallelVerify?: number;
   /** Wie oft die Abnahme zurück in die Entwicklung geben darf. Danach entscheidet der Mensch. */
   maxReworks: number;
   /** GitHub-Nutzer, deren Kommentare die Factory als Antwort oder Änderungswunsch annimmt (zusätzlich zum eigenen Login) */
@@ -113,6 +118,12 @@ export function loadConfig(path = CONFIG_PATH): Config {
     const cpus = typeof c.containerCpus === "number" || (typeof c.containerCpus === "string" && c.containerCpus.trim()) ? Number(c.containerCpus) : NaN;
     if (Number.isFinite(cpus) && cpus > 0) { c.containerCpus = cpus; lastInvalid.delete("containerCpus"); }
     else dropInvalid(c, "containerCpus", "Positive Zahl erwartet, z. B. 1.5. Agent-Container laufen ohne CPU-Grenze.");
+  }
+  if ("maxParallelVerify" in c) {
+    const v = c.maxParallelVerify;
+    const n = typeof v === "number" || (typeof v === "string" && v.trim()) ? Number(v) : NaN;
+    if (Number.isInteger(n) && n > 0) { c.maxParallelVerify = n; lastInvalid.delete("maxParallelVerify"); }
+    else dropInvalid(c, "maxParallelVerify", "Ganze Zahl ab 1 erwartet, z. B. 2. Es gilt der vom Rechner abgeleitete Standard.");
   }
   if ("selfHostedRunner" in c) {
     const r = c.selfHostedRunner;
@@ -339,6 +350,30 @@ const scenarioDir = (cfg: Config, repo: string, n: number) => join(cfg.dataDir, 
 const agentLimits = (cfg: Config) => ["--memory", cfg.containerMemory, "--memory-swap", cfg.containerMemory,
   ...(cfg.containerCpus ? ["--cpus", String(cfg.containerCpus)] : []), "--pids-limit", "4096", "--shm-size", "1g"];
 
+// ---------- Verify-Slots (#81) ----------
+// Hostweite Grenze für gleichzeitige factory-verify-Läufe. Jeder Job-Container bekommt denselben Host-Ordner,
+// darin eine flock-Sperrdatei pro Slot (siehe image/bin/factory-verify-slots).
+
+/** Standard-Slotzahl: Ohne CPU-Grenze kann ein Prüflauf alle Kerne belegen, also ein Slot.
+ *  Mit CPU-Grenze so viele Läufe, wie Kerne dafür reichen. Nie weniger als ein Slot. */
+export function defaultVerifySlots(hostCpus: number, containerCpus?: number): number {
+  if (!containerCpus) return 1;
+  return Math.max(1, Math.floor(hostCpus / containerCpus));
+}
+
+const VERIFY_SLOTS_MOUNT = "/verify-slots";
+
+/** Mount und Umgebung für die Verify-Slots eines Job-Containers. Legt den Slot-Ordner an. */
+function verifySlotArgs(cfg: Config): string[] {
+  const dir = join(cfg.dataDir, "verify-slots");
+  mkdirSync(dir, { recursive: true });
+  chownSync(dir, CONTAINER_UID, CONTAINER_UID);
+  const hostCpus = availableParallelism();
+  const slots = cfg.maxParallelVerify ?? defaultVerifySlots(hostCpus, cfg.containerCpus);
+  return ["-v", `${dir}:${VERIFY_SLOTS_MOUNT}`, "-e", `FACTORY_VERIFY_SLOTS_DIR=${VERIFY_SLOTS_MOUNT}`,
+    "-e", `FACTORY_VERIFY_SLOTS=${slots}`, "-e", `FACTORY_HOST_CPUS=${hostCpus}`];
+}
+
 async function listContainers(): Promise<Container[]> {
   const names = (await docker(["ps", "-a", "--filter", "label=software-factory=1", "--format", "{{.Names}}"])).split("\n").filter(Boolean);
   const result: Container[] = [];
@@ -441,7 +476,7 @@ async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mod
     "-e", `REPO=${repo}`, "-e", `ISSUE=${issue.number}`, "-e", `BRANCH=factory/${issue.number}`,
     "-e", `MODEL=${cfg.model}`, "-e", `WORKFLOW=${cfg.workflow}`, "-e", `PHASE=${phase}`, "-e", `MODE=${mode}`,
     "-e", "GH_TOKEN", "-e", authVar, // Werte kommen aus der Umgebung, nicht aus der Kommandozeile
-    "-v", `${dir}:/work`, ...scenarioMount,
+    "-v", `${dir}:/work`, ...scenarioMount, ...verifySlotArgs(cfg),
     await imageFor(cfg, repo),
   ], { GH_TOKEN: ghToken });
   log("job:started", { repo, issue: issue.number, phase, mode, container: name });

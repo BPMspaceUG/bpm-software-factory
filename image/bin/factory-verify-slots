@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# Verify-Slots (#81): hostweite Grenze, wie viele factory-verify-Läufe gleichzeitig ihre Checks ausführen.
+# Wird von factory-verify eingebunden (source), nicht direkt aufgerufen.
+#
+# Der Runner hängt in jeden Job-Container denselben Host-Ordner ein und übergibt:
+#   FACTORY_VERIFY_SLOTS_DIR      Ordner mit einer Sperrdatei pro Slot (slot-0, slot-1, ...)
+#   FACTORY_VERIFY_SLOTS          Anzahl Slots (maxParallelVerify)
+#   FACTORY_HOST_CPUS             Kerne des Hosts (nur zur Anzeige)
+#   FACTORY_VERIFY_SLOT_TIMEOUT   Höchstens so viele Sekunden auf einen Slot warten (Standard 1800)
+#
+# Die Sperren sind flock(1)-Sperren auf offenen Dateien: Stirbt der Prozess oder der Container,
+# gibt der Kernel sie frei. Es bleiben keine veralteten Sperren liegen.
+# Ohne FACTORY_VERIFY_SLOTS_DIR (Aufruf von Hand, alter Runner) läuft factory-verify ohne Warten.
+
+# Exit-Code, wenn die Wartezeit abläuft. Kein roter Check: Es wurde gar nicht geprüft.
+VERIFY_SLOT_TIMEOUT_EXIT=75
+
+# Belegt einen freien Slot und hält ihn, bis verify_slot_release oder das Ende des aufrufenden Prozesses ihn freigibt.
+# Rückgabe 0: Slot belegt (oder keine Koordination). Rückgabe VERIFY_SLOT_TIMEOUT_EXIT: Wartezeit abgelaufen.
+verify_slot_acquire() {
+  local dir="${FACTORY_VERIFY_SLOTS_DIR:-}"
+  [ -n "$dir" ] && [ -d "$dir" ] || return 0
+  local slots="${FACTORY_VERIFY_SLOTS:-1}" timeout="${FACTORY_VERIFY_SLOT_TIMEOUT:-1800}"
+  [[ "$slots" =~ ^[1-9][0-9]*$ ]] || slots=1
+  [[ "$timeout" =~ ^[0-9]+$ ]] || timeout=1800
+  local start; start=$(date +%s)
+  local since; since=$(date +%H:%M:%S)
+  local waited=0 opened i f fd
+  while :; do
+    opened=0
+    for ((i = 0; i < slots; i++)); do
+      f="$dir/slot-$i"
+      [ -e "$f" ] || : >>"$f" 2>/dev/null
+      # Klammer nötig: "exec ... 2>/dev/null" würde stderr der ganzen Shell umleiten
+      { exec {fd}<"$f"; } 2>/dev/null || continue
+      opened=1
+      if flock -n "$fd"; then
+        VERIFY_SLOT_FD=$fd
+        [ $waited -eq 1 ] && echo "Verify-Slot $((i + 1)) von $slots frei nach $(($(date +%s) - start)) s, prüfe jetzt."
+        return 0
+      fi
+      exec {fd}<&-
+    done
+    # Keine Sperrdatei nutzbar (z. B. Ordner nur lesbar): Warten hilft nicht, also ohne Koordination prüfen
+    if [ $opened -eq 0 ]; then
+      echo "Warnung: Sperrdateien in $dir nicht nutzbar, prüfe ohne Verify-Slot." >&2
+      return 0
+    fi
+    if [ $waited -eq 0 ]; then
+      echo "⏳ Warte auf einen freien Verify-Slot (seit $since, $slots Slot(s) auf ${FACTORY_HOST_CPUS:-?} Kernen belegt, höchstens $timeout s)."
+      waited=1
+    fi
+    if [ $(($(date +%s) - start)) -ge "$timeout" ]; then
+      echo "Zeitlimit beim Warten auf einen Verify-Slot abgelaufen (seit $since, $timeout s). Es wurde nichts geprüft, das ist kein roter Check. factory-verify später erneut starten." >&2
+      return $VERIFY_SLOT_TIMEOUT_EXIT
+    fi
+    sleep 1
+  done
+}
+
+# Gibt den belegten Slot frei (z. B. während factory-verify auf sinkende Last wartet).
+verify_slot_release() {
+  [ -n "${VERIFY_SLOT_FD:-}" ] || return 0
+  exec {VERIFY_SLOT_FD}<&-
+  unset VERIFY_SLOT_FD
+}
+
+# Führt einen Befehl ohne die Slot-Sperre aus: Sonst hielte ein zurückgelassener Hintergrundprozess
+# (z. B. ein Dev-Server aus einem Check) die geerbte Sperre und damit den Slot fest.
+verify_slot_run() {
+  if [ -n "${VERIFY_SLOT_FD:-}" ]; then "$@" {VERIFY_SLOT_FD}<&-; else "$@"; fi
+}

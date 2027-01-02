@@ -4,7 +4,7 @@ FROM mcr.microsoft.com/playwright:v1.65.0-noble
 
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update -qq \
- && apt-get install -y -qq --no-install-recommends git jq curl ca-certificates gnupg \
+ && apt-get install -y -qq --no-install-recommends git jq curl ca-certificates gnupg util-linux \
  && install -m 0755 -d /etc/apt/keyrings \
  && curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg -o /etc/apt/keyrings/githubcli.gpg \
  && chmod go+r /etc/apt/keyrings/githubcli.gpg \
@@ -16,7 +16,7 @@ RUN apt-get update -qq \
 RUN npm install -g playwright@1.65.0 && npm cache clean --force
 ENV NODE_PATH=/usr/lib/node_modules
 
-# Factory-Werkzeuge, Playbook und Workflow
+# Factory-Werkzeuge, Playbook und Workflow (factory-verify-slots braucht flock aus util-linux)
 COPY image/bin/ /usr/local/bin/
 COPY image/entrypoint.sh /factory/entrypoint.sh
 COPY image/preview.sh /factory/preview.sh

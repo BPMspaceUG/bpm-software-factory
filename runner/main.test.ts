@@ -859,3 +859,178 @@ test("Laufende Vorschau ohne Node im Fallback-Modus: kein Node, kein Kommentar-E
   assert.equal(r.nodeRuns.length, 0);
   assert.equal(r.edits.length, 0);
 });
+
+// ---------- Build-Gate: Docker-Images auf dem PR-Commit bauen (#93) ----------
+
+import { buildGateDecision, buildGatePlan, composeGateViolation, GATE_MARKER } from "./main.ts";
+
+const SHA = "e6b75641234567890abcdef1234567890abcdef0";
+const files = (...names: string[]) => (f: string) => names.includes(f);
+
+test("Build-Gate: mit docker-compose.FACTORY.yml wird der Compose-Stack gebaut, auch wenn ein Dockerfile da ist", () => {
+  const plan = buildGatePlan("Org/My.Repo", 117, SHA, files("docker-compose.FACTORY.yml", "Dockerfile"))!;
+  assert.equal(plan.kind, "compose");
+  assert.deepEqual(plan.build, ["docker", "compose", "-p", "sf-gate-org-my-repo-117", "-f", "docker-compose.FACTORY.yml", "build"]);
+  // Aufräumen: keine laufenden Container, keine gebauten Images des Gate-Projekts
+  assert.deepEqual(plan.cleanup, [["docker", "compose", "-p", "sf-gate-org-my-repo-117", "-f", "docker-compose.FACTORY.yml", "down", "--rmi", "local", "--volumes", "--remove-orphans"]]);
+});
+
+test("Build-Gate: ohne Compose-Datei wird das Dockerfile mit eigenem Tag pro Issue gebaut", () => {
+  const plan = buildGatePlan("Org/My.Repo", 117, SHA, files("Dockerfile"))!;
+  assert.equal(plan.kind, "dockerfile");
+  assert.deepEqual(plan.build, ["docker", "build", "-t", "sf-gate-org-my-repo-117:e6b756412345", "-f", "Dockerfile", "."]);
+  assert.deepEqual(plan.cleanup, [["docker", "image", "rm", "-f", "sf-gate-org-my-repo-117:e6b756412345"]]);
+});
+
+test("Build-Gate: verschiedene Issues bekommen verschiedene Compose-Projekte", () => {
+  const a = buildGatePlan("o/r", 1, SHA, files("docker-compose.FACTORY.yml"))!;
+  const b = buildGatePlan("o/r", 2, SHA, files("docker-compose.FACTORY.yml"))!;
+  assert.notEqual(a.project, b.project);
+});
+
+test("Build-Gate: ohne Compose-Datei und ohne Dockerfile wird das Gate übersprungen", () => {
+  assert.equal(buildGatePlan("o/r", 1, SHA, files("README.md")), null);
+});
+
+const composePlan = () => buildGatePlan("o/r", 117, SHA, files("docker-compose.FACTORY.yml"))!;
+const gateOpts = { sha: SHA, timeoutMinutes: 20 };
+
+test("Build-Gate: erfolgreicher Build oder übersprungenes Gate → weiter wie bisher (Abnahme)", () => {
+  assert.deepEqual(buildGateDecision(composePlan(), { exitCode: 0, timedOut: false, output: "ok" }, gateOpts), { next: "continue" });
+  assert.deepEqual(buildGateDecision(null, null, gateOpts), { next: "continue" });
+});
+
+test("Build-Gate: fehlgeschlagener Build → Rückgabe in den Bau mit Marker, Grund und Log-Ende", () => {
+  const log = "#7 [app 4/6] COPY assets ./assets\nERROR: failed to compute cache key: \"/assets\": not found\n";
+  const d = buildGateDecision(composePlan(), { exitCode: 1, timedOut: false, output: log }, gateOpts);
+  assert.equal(d.next, "rework");
+  if (d.next !== "rework") return;
+  assert.equal(d.status, "working");
+  assert.equal(d.marker, GATE_MARKER);
+  assert.equal(GATE_MARKER, "rework:gate");
+  assert.match(d.comment, /Docker-Image baut nicht/);
+  assert.match(d.comment, /docker compose -f docker-compose\.FACTORY\.yml build/);
+  assert.match(d.comment, /e6b7564/);
+  assert.match(d.comment, /Exit-Code 1/);
+  assert.ok(d.comment.includes('"/assets": not found'));
+});
+
+test("Build-Gate: Zeitüberschreitung zählt als fehlgeschlagener Build und wird so benannt", () => {
+  const d = buildGateDecision(composePlan(), { exitCode: 137, timedOut: true, output: "Step 3/9 ..." }, gateOpts);
+  assert.equal(d.next, "rework");
+  if (d.next !== "rework") return;
+  assert.match(d.comment, /Zeitlimit von 20 Minuten/);
+});
+
+test("Build-Gate: Log-Ende im Kommentar ist geschwärzt, gekürzt und kann den Codeblock nicht schließen", () => {
+  const output = "x\n".repeat(5000) + "Token ghp_abcdefghijklmnopqrstuvwxyz0123456789 ```\nletzte Zeile";
+  const d = buildGateDecision(buildGatePlan("o/r", 1, SHA, files("Dockerfile")), { exitCode: 1, timedOut: false, output }, gateOpts);
+  if (d.next !== "rework") return assert.fail("rework erwartet");
+  assert.ok(!d.comment.includes("ghp_abcdefghijklmnopqrstuvwxyz0123456789"));
+  assert.ok(d.comment.includes("letzte Zeile"));
+  assert.ok(d.comment.length < 5000);
+  assert.equal(d.comment.split("```").length, 3); // genau ein Codeblock
+  assert.match(d.comment, /docker build -f Dockerfile \./);
+});
+
+test("Build-Gate: der nächste Bau im Modus rework wird auf den Gate-Kommentar verwiesen, nicht auf die Abnahme", () => {
+  const i = issue([c("alex", `<!-- software-factory:accepting:build -->\nGebaut`), c("alex", `<!-- software-factory:${GATE_MARKER} -->\n### 🧱 Build-Gate: Docker-Image baut nicht`)]);
+  const prompt = buildPrompt(cfg(), "a/b", i as any, "build", "rework", "https://x/pull/1");
+  assert.match(prompt, /Modus: Rückgabe aus dem Build-Gate/);
+  assert.match(prompt, /„Build-Gate: Docker-Image baut nicht“/);
+  assert.ok(!prompt.includes("Abnahme nicht bestanden"));
+});
+
+test("Rückgabe aus der Abnahme verweist weiter auf „Abnahme nicht bestanden“", () => {
+  const i = issue([c("alex", `<!-- software-factory:rework:accept -->\n### Abnahme nicht bestanden`)]);
+  const prompt = buildPrompt(cfg(), "a/b", i as any, "build", "rework", "https://x/pull/1");
+  assert.match(prompt, /Modus: Rückgabe aus der Abnahme/);
+});
+
+test("Build-Gate: Compose-Build-Kontexte außerhalb des Repos, SSH, Host-Netz und privileged werden abgewiesen", () => {
+  const root = tmp();
+  mkdirSync(join(root, "app"));
+  symlinkSync("/etc", join(root, "raus"));
+  const cfgOf = (build: any, extra: any = {}) => ({ services: { app: { build } }, ...extra });
+  assert.equal(composeGateViolation(cfgOf({ context: join(root, "app"), dockerfile: "Dockerfile" }), root), null);
+  assert.equal(composeGateViolation({ services: { redis: { image: "redis:7" } } }, root), null);
+  assert.match(composeGateViolation(cfgOf({ context: "/" }), root)!, /außerhalb/);
+  assert.match(composeGateViolation(cfgOf({ context: join(root, "raus") }), root)!, /außerhalb/);
+  assert.match(composeGateViolation(cfgOf({ context: root, dockerfile: "/etc/passwd" }), root)!, /außerhalb/);
+  assert.match(composeGateViolation(cfgOf({ context: root, additional_contexts: { x: "/var/lib" } }), root)!, /außerhalb/);
+  assert.equal(composeGateViolation(cfgOf({ context: root, additional_contexts: { x: "docker-image://alpine" } }), root), null);
+  assert.match(composeGateViolation(cfgOf({ context: root, ssh: ["default"] }), root)!, /ssh/);
+  assert.match(composeGateViolation(cfgOf({ context: root, network: "host" }), root)!, /network/);
+  assert.match(composeGateViolation(cfgOf({ context: root, privileged: true }), root)!, /privileged/);
+  assert.match(composeGateViolation(cfgOf({ context: root, secrets: [{ source: "s" }] }, { secrets: { s: { file: "/etc/shadow" } } }), root)!, /außerhalb/);
+});
+
+// finish() mit simuliertem Klon: gh repo clone legt die angegebenen Dateien im Zielordner an
+async function finishGate(repoFiles: Record<string, string>, docker: (cmd: string[]) => { out?: string; fail?: boolean } = () => ({})) {
+  respond = (cmd) => {
+    if (cmd[0] === "gh" && cmd[1] === "repo" && cmd[2] === "clone") {
+      mkdirSync(cmd[4], { recursive: true });
+      for (const [f, content] of Object.entries(repoFiles)) writeFileSync(join(cmd[4], f), content);
+    }
+    return cmd[0] === "docker" ? docker(cmd).out : undefined;
+  };
+  failing = (cmd) => cmd[0] === "docker" && !!docker(cmd).fail;
+  try {
+    const verify = JSON.stringify({ sha: headSha, ok: true, results: [{ name: "lint", exit: 0 }] });
+    const r = await finishRun("build", { "status.json": '{"status":"accepting","pr":"https://x/pull/1"}', "verify.json": verify, "claude.jsonl": result() });
+    const comments = calls.filter((x) => x.cmd[1] === "issue" && x.cmd[2] === "comment").map((x) => x.stdin);
+    const labels = calls.filter((x) => x.cmd[1] === "issue" && x.cmd[2] === "edit").map((x) => argAfter(x.cmd, "--add-label"));
+    const dockerCalls = calls.filter((x) => x.cmd[0] === "docker").map((x) => x.cmd);
+    return { ...r, comments, labels, dockerCalls };
+  } finally { respond = null; failing = null; }
+}
+
+test("Build-Gate im Lauf: ohne Dockerfile und Compose-Datei geht der Bau wie bisher in die Abnahme", async () => {
+  const r = await finishGate({ "README.md": "x" });
+  assert.equal(r.metric.status, "accepting");
+  assert.deepEqual(r.comments, []);
+  assert.ok(!r.dockerCalls.some((c) => c[1] === "build" || c[1] === "compose"));
+});
+
+test("Build-Gate im Lauf: Dockerfile baut → Abnahme, gebautes Image wird weggeräumt", async () => {
+  const r = await finishGate({ "Dockerfile": "FROM alpine" });
+  assert.equal(r.metric.status, "accepting");
+  assert.deepEqual(r.comments, []);
+  assert.ok(r.dockerCalls.some((c) => c[1] === "build" && c.includes("sf-gate-a-b-7:" + headSha.slice(0, 12))));
+  assert.ok(r.dockerCalls.some((c) => c[1] === "image" && c[2] === "rm"));
+});
+
+test("Build-Gate im Lauf: Compose-Build schlägt fehl → working (rework) mit Gate-Kommentar, nie Abnahme", async () => {
+  const r = await finishGate({ "docker-compose.FACTORY.yml": "services: {}", "Dockerfile": "FROM alpine" }, (cmd) => {
+    if (cmd[1] === "compose" && cmd.includes("config")) return { out: JSON.stringify({ services: { app: { build: { context: "." } } } }) };
+    if (cmd[1] === "compose" && cmd.at(-1) === "build") return { out: 'ERROR: failed to compute cache key: "/assets": not found', fail: true };
+    return {};
+  });
+  assert.equal(r.metric.status, "working");
+  assert.equal(r.comments.length, 1);
+  assert.ok(r.comments[0].startsWith(`<!-- software-factory:${GATE_MARKER} -->`));
+  assert.ok(r.comments[0].includes('"/assets": not found'));
+  assert.deepEqual(r.labels, ["factory:working"]);
+  // Aufräumen auch nach dem Fehlschlag
+  assert.ok(r.dockerCalls.some((c) => c[1] === "compose" && c.includes("down")));
+});
+
+test("Build-Gate im Lauf: Compose-Datei mit Build-Kontext außerhalb des Repos wird nicht gebaut, sondern zurückgegeben", async () => {
+  const r = await finishGate({ "docker-compose.FACTORY.yml": "services: {}" }, (cmd) =>
+    cmd[1] === "compose" && cmd.includes("config") ? { out: JSON.stringify({ services: { app: { build: { context: "/" } } } }) } : {});
+  assert.equal(r.metric.status, "working");
+  assert.ok(!r.dockerCalls.some((c) => c[1] === "compose" && c.at(-1) === "build"));
+  assert.match(r.comments[0], /außerhalb/);
+});
+
+test("loadConfig: Build-Gate-Zeitlimit wird übernommen, ungültige Werte fallen auf den Standard zurück", (t) => {
+  const load = (v: unknown) => {
+    const file = join(tmp(), "config.json");
+    writeFileSync(file, JSON.stringify({ repos: [], buildGateTimeoutMinutes: v }));
+    const m = t.mock.method(console, "log", () => {});
+    try { return loadConfig(file).buildGateTimeoutMinutes; } finally { m.mock.restore(); }
+  };
+  assert.equal(load(30), 30);
+  assert.equal(load("15"), 15);
+  for (const bad of [0, -5, "lang", null]) assert.equal(load(bad), undefined, `Wert ${JSON.stringify(bad)}`);
+});

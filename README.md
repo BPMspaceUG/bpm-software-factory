@@ -19,7 +19,7 @@ Optional: Matt Pocock's workflow, see [docs/pocock-workflow.md](docs/pocock-work
 
 Bugs gehen auch ohne Spec: Issue mit Label `factory` anlegen und beschreiben, was falsch ist und was du erwartest.
 
-**Status auf dem Board:** Neu → In Prüfung → Rückfrage / Abgelehnt → Freigegeben → In Arbeit (Architektur · Umsetzung · Tests) → Abnahme → Review → Fertig, bei technischen Fehlern Fehlgeschlagen. Prüfung, Entwicklung und Abnahme sind getrennte Läufe in eigenen Containern: Neue Issues werden sofort geprüft, entwickelt wird, sobald ein Platz frei ist.
+**Status auf dem Board:** Neu → In Prüfung → Rückfrage / Abgelehnt → Freigegeben → In Arbeit (Architektur · Umsetzung · Tests) → Abnahme → Review → Fertig, bei technischen Fehlern Fehlgeschlagen. Prüfung, Entwicklung und Abnahme sind getrennte Läufe in eigenen Containern: Neue Issues werden sofort geprüft, entwickelt wird, sobald ein Platz frei ist. Vor der Abnahme baut der Runner die Docker-Images des Repos auf dem gepushten PR-Commit (Build-Gate: `docker-compose.FACTORY.yml`, sonst `Dockerfile`, sonst übersprungen; Zeitlimit `buildGateTimeoutMinutes`, Standard 20). Baut das Image nicht, geht das Issue mit dem Ende des Build-Logs als Rückgabe zurück nach In Arbeit und erreicht weder Abnahme noch Review.
 
 > 🚧 Erste Version, in aktiver Entwicklung.
 

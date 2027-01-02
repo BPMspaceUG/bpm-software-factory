@@ -475,6 +475,7 @@ async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mod
     ...agentLimits(cfg),
     "-e", `REPO=${repo}`, "-e", `ISSUE=${issue.number}`, "-e", `BRANCH=factory/${issue.number}`,
     "-e", `MODEL=${cfg.model}`, "-e", `WORKFLOW=${cfg.workflow}`, "-e", `PHASE=${phase}`, "-e", `MODE=${mode}`,
+    "-e", `FACTORY_ALLOWED_USERS=${(cfg.allowedUsers ?? []).join(",")}`, // wessen Kommentare zählen (factory-version-marker)
     "-e", "GH_TOKEN", "-e", authVar, // Werte kommen aus der Umgebung, nicht aus der Kommandozeile
     "-v", `${dir}:/work`, ...scenarioMount, ...verifySlotArgs(cfg),
     await imageFor(cfg, repo),

@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+# Sorgt dafür, dass ein Commit des Pull Requests mit dem passenden Versionsmarker endet, und pusht den Branch.
+# Der Release-Workflow (Skill c-bpm-sk-release-version) erhöht beim Merge danach die Version: #major X, #minor Y, #patch Z.
+#
+#   factory-version-marker <major|minor|patch>     (vor dem letzten factory-verify aufrufen, alles committet)
+#
+# Argument: Art der Änderung des GANZEN Pull Requests (major inkompatibel, minor neues Verhalten, patch Fix) oder der
+# Marker, den das Issue in freien Worten wählt. Eine eigene Zeile "Marker: `#minor`" im Issue-Text oder im Kommentar
+# eines berechtigten Menschen (der letzte gewinnt) schlägt das Argument.
+# Endet schon ein Commit mit diesem oder einem höheren Marker, kommt kein neuer dazu; ein erneuter Aufruf ist also
+# gefahrlos. Sonst ein leerer Commit. Nie Force-Push, nie umgeschriebene Historie, nie ein Tag.
+#
+# Braucht REPO, ISSUE, BRANCH und FACTORY_DEFAULT_BRANCH; FACTORY_ALLOWED_USERS (Komma-Liste, vom Runner) sind die
+# Menschen, deren Kommentare zählen, dazu immer das Login der Factory (wie isTrusted in runner/main.ts).
+#
+# Exit: 0 erledigt und gepusht, 1 gh oder git fehlgeschlagen (erneut aufrufen),
+#       2 Aufruf- oder Vorgabefehler (Argument, Branch, uncommittete Änderungen, anderer Marker im PR-Titel).
+set -uo pipefail
+
+log() { echo "[factory] $*" >&2; }
+die() { log "$2"; exit "$1"; }
+
+WANTED="${1:-}"
+case "$#:$WANTED" in 1:major|1:minor|1:patch) ;; *) die 2 "Aufruf: factory-version-marker <major|minor|patch>" ;; esac
+: "${REPO:?}" "${ISSUE:?}" "${BRANCH:?}" "${FACTORY_DEFAULT_BRANCH:?}"
+cd "${FACTORY_WORK:-/work}/repo" || exit 2
+[ "$(git symbolic-ref --short -q HEAD)" = "$BRANCH" ] || die 2 "Der Checkout steht nicht auf $BRANCH."
+STATUS=$(git status --porcelain) || die 1 "git status fehlgeschlagen."
+[ -z "$STATUS" ] || die 2 "Es gibt uncommittete Änderungen. Erst committen, dann den Versionsmarker setzen."
+
+# Steht #<marker> im Text auf stdin? Muss genau so lesen wie has_marker in scripts/release-version des Skills
+# c-bpm-sk-release-version: eigenes Wort, Groß-/Kleinschreibung egal, in Backticks zählt es nicht.
+# shellcheck disable=SC2016 # Backticks sind wörtlich gemeint
+strip_code() { sed -E 's/``([^`]|`[^`])*``/./g; s/`[^`]*`/./g'; }
+has_marker() { strip_code | grep -iE "(^|[[:space:](,*[])#$1(\$|[^[:alnum:]_/-])" >/dev/null; }
+# Ist #<marker> das letzte Wort des Texts auf stdin?
+ends_with_marker() { strip_code | sed '/^[[:space:]]*$/d' | tail -n 1 | grep -iE "(^|[[:space:](,*[])#$1[[:space:]]*\$" >/dev/null; }
+rank() { case "$1" in major) echo 3 ;; minor) echo 2 ;; patch) echo 1 ;; esac; }
+
+# ---------- Hat das Issue einen Marker gewählt? ----------
+
+ISSUE_JSON=$(gh issue view "$ISSUE" -R "$REPO" --json body,comments) || die 1 "Issue #$ISSUE konnte nicht gelesen werden, kein Marker gesetzt."
+LOGIN=$(gh api user --jq .login) && [ -n "$LOGIN" ] || die 1 "Login der Factory konnte nicht gelesen werden, kein Marker gesetzt."
+# chosen: Marker aus ganzen Zeilen wie "- **Marker:** `#minor`". Codeblöcke und HTML-Kommentare zählen nicht,
+# widersprechen sich die Zeilen, ist nichts gewählt.
+# shellcheck disable=SC2016 # jq-Variablen und Backticks sind wörtlich gemeint
+CHOSEN=$(jq -r --arg login "$LOGIN" --arg allowed "${FACTORY_ALLOWED_USERS:-}" '
+  def chosen:
+    (. // "") | gsub("\r"; "") | gsub("<!--[\\s\\S]*?-->"; "")
+    | reduce split("\n")[] as $line ({fence: null, found: []};
+        (($line | capture("^ {0,3}(?:(?:[-+*]|[0-9]+[.)]) +)?(?<f>`{3,}|~{3,})(?<rest>.*)$")) // null) as $f
+        | .fence as $open
+        | if $open then
+            if $f and ($f.f | startswith($open[0:1])) and ($f.f | length) >= ($open | length) and ($f.rest | test("^\\s*$"))
+            then .fence = null else . end
+          elif $f and ($f.rest | contains("`") | not) then .fence = $f.f
+          else .found += [$line | capture("^ {0,3}(?:(?:[-+*]|[0-9]+[.)])\\s+)?[*_]*(?:versions?[ -]?)?marker[*_]*\\s*:\\s*[*_]*\\s*`?#(?<m>major|minor|patch)`?[*_]*\\.?[*_]*\\s*$"; "i").m | ascii_downcase]
+          end)
+    | .found | unique | if length == 1 then .[0] else null end;
+  ($allowed | ascii_downcase | split(",") | map(gsub("^\\s+|\\s+$"; ""))) as $users
+  # Wie im Runner: Kommentare der Factory (software-factory-Marker, Zerlegung aus /to-tickets) sind keine Antwort eines Menschen
+  | [.comments[]? | (.author.login // "") as $who
+      | select($who != "" and ($who == $login or ($users | index($who | ascii_downcase)) != null))
+      | select(.body | (contains("<!-- software-factory:") or startswith("### 🧩 Zerlegung in Tickets")) | not)
+      | .body | chosen | select(. != null)] as $comments
+  | ($comments | last) // (.body | chosen) // ""' <<< "$ISSUE_JSON") || die 1 "Antwort von gh zu Issue #$ISSUE ist unbrauchbar, kein Marker gesetzt."
+if [ -n "$CHOSEN" ]; then
+  [ "$CHOSEN" = "$WANTED" ] || log "Das Issue wählt #$CHOSEN, das gilt statt #$WANTED."
+  WANTED="$CHOSEN"
+fi
+
+# ---------- PR-Titel: landet beim Merge in der Commit-Nachricht ----------
+
+PRS=$(gh pr list -R "$REPO" --head "$BRANCH" --state open --json title,url,isCrossRepository) || die 1 "Offene Pull Requests konnten nicht gelesen werden, kein Marker gesetzt."
+TITLES=$(jq -r '.[] | select(.isCrossRepository | not) | .title' <<< "$PRS") || die 1 "Antwort von gh zu den Pull Requests ist unbrauchbar, kein Marker gesetzt."
+for M in major minor patch; do
+  if [ "$M" != "$WANTED" ] && has_marker "$M" <<< "$TITLES"; then
+    die 2 "Der PR-Titel enthält #$M, gewollt ist #$WANTED. Der Titel landet beim Merge in der Commit-Nachricht: Setz #$M dort in Backticks (gh pr edit -R \"$REPO\" --title '…'), dann erneut aufrufen. Titel: $TITLES"
+  fi
+done
+
+# ---------- Marker in den Commits des Branches ----------
+
+git fetch -q origin "+refs/heads/$FACTORY_DEFAULT_BRANCH:refs/remotes/origin/$FACTORY_DEFAULT_BRANCH" || die 1 "origin/$FACTORY_DEFAULT_BRANCH konnte nicht geholt werden, kein Marker gesetzt."
+COMMITS=$(git rev-list "origin/$FACTORY_DEFAULT_BRANCH..HEAD") || die 1 "Commits des Branches konnten nicht gelesen werden, kein Marker gesetzt."
+DONE=""; HIGHER=""
+for SHA in $COMMITS; do
+  MSG=$(git log -1 --format=%B "$SHA")
+  for M in major minor patch; do
+    [ "$(rank "$M")" -ge "$(rank "$WANTED")" ] || continue
+    [ -z "$DONE" ] && ends_with_marker "$M" <<< "$MSG" && DONE="$(git rev-parse --short "$SHA") (#$M)"
+    [ "$M" != "$WANTED" ] && has_marker "$M" <<< "$MSG" && HIGHER+="${HIGHER:+, }#$M in $(git rev-parse --short "$SHA")"
+  done
+done
+
+if [ -n "$DONE" ]; then
+  log "Marker steht schon am Ende von $DONE, kein neuer Commit."
+else
+  # Ohne Hooks des Ziel-Repos: nach dem Marker darf keine Zeile folgen, und ein leerer Commit hat nichts zu prüfen
+  git -c core.hooksPath=/dev/null commit -q --allow-empty -m "chore(#$ISSUE): Versionsmarker für diesen Pull Request #$WANTED" || die 1 "Marker-Commit fehlgeschlagen."
+  log "Marker-Commit $(git rev-parse --short HEAD) endet mit #$WANTED."
+fi
+git push -q origin "HEAD:refs/heads/$BRANCH" || die 1 "Push von $BRANCH fehlgeschlagen. Stand von origin holen und mergen (nie force-pushen), dann erneut aufrufen."
+
+if [ -n "$HIGHER" ]; then
+  log "WARNUNG: Höherer Marker als #$WANTED in den Commits: $HIGHER. Beim Merge zählt der höchste. Die Historie wird nicht umgeschrieben: Nenne das im PR-Text unter „Merge Danger“ (bzw. „Einschätzung“)."
+fi

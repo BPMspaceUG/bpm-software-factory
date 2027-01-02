@@ -524,6 +524,7 @@ async function checkBuild(repo: string, issue: number, dir: string, prUrl?: stri
 
 // ---------- Build-Gate (#93) ----------
 // Nach einem gültigen "built" baut der Runner die Docker-Images des Repos auf genau dem gepushten Commit.
+// Das Gate läuft im Hintergrund (siehe startBuildGate), die Hauptschleife wartet nicht darauf.
 // Baut das Image nicht, geht das Issue als Rückgabe zurück in den Bau, nie in die Abnahme oder auf review.
 
 export const GATE_COMPOSE_FILE = "docker-compose.FACTORY.yml";
@@ -752,6 +753,37 @@ async function runBuildGate(cfg: Config, repo: string, issue: number, sha: strin
   }
 }
 
+// Das Gate läuft neben der Hauptschleife (Abnahme-Befund S-11): finish() startet es und kehrt sofort zurück, der
+// beendete Bau-Container bleibt bis zum Ergebnis liegen. tick() ruft finish() in jedem Durchlauf erneut auf und wertet
+// das Ergebnis aus, sobald es da ist. Andere Issues und Repos laufen währenddessen normal weiter.
+// Nach einem Neustart des Runners ist die Liste leer, das Gate startet dann für den liegenden Container neu.
+type GateOutcome = { issue: Issue; decision: GateDecision } | { error: string };
+type GateTask = { sha: string; startedAt: number; done: Promise<void>; outcome?: GateOutcome };
+const gates = new Map<string, GateTask>(); // Schlüssel: crashKey(repo, issue)
+
+/** Laufende Gates (noch ohne Ergebnis): belegen je einen Platz aus maxParallel. */
+const runningGates = () => [...gates.values()].filter((t) => !t.outcome).length;
+
+/** Startet das Gate im Hintergrund. Wirft nie; Fehler landen als { error } im Ergebnis. */
+function startBuildGate(cfg: Config, repo: string, issue: number, sha: string): GateTask {
+  const task = { sha, startedAt: Date.now() } as GateTask;
+  task.done = (async () => {
+    try {
+      // Rückgaben aus Gate und Abnahme seit der letzten Freigabe zählen gemeinsam gegen maxReworks (#94)
+      const gateIssue = JSON.parse(await gh(["issue", "view", String(issue), "-R", repo, "--json", "number,title,body,url,labels,comments"])) as Issue;
+      task.outcome = { issue: gateIssue, decision: await runBuildGate(cfg, repo, issue, sha, reworksSinceApproval(gateIssue)) };
+    } catch (e) {
+      task.outcome = { error: redact(`Das Build-Gate konnte nicht laufen: ${String(e).slice(0, 500)}`) };
+    }
+  })();
+  gates.set(crashKey(repo, issue), task);
+  log("gate:started", { repo, issue, sha });
+  return task;
+}
+
+/** Für Tests: wartet, bis alle laufenden Gates ein Ergebnis haben. */
+export const settleBuildGates = () => Promise.all([...gates.values()].map((t) => t.done));
+
 /** Exit-Code von factory-claude/factory-implement-spec: Claude-Aufruf nach Sub-Agent-Stopp ohne Erfolg beendet */
 export const STOP_EXIT = 75;
 
@@ -813,6 +845,9 @@ export function subagentStopCause(stop: SubagentStop, stream: string): string {
 
 /** Wertet einen beendeten Container aus und räumt ihn weg. `reason` = Grund, warum der Runner ihn beendet hat. */
 async function finish(cfg: Config, c: Container, reason?: string) {
+  const gateKey = crashKey(c.repo, c.issue);
+  // Build-Gate läuft noch: Container liegen lassen, nächster Durchlauf schaut wieder
+  if (!reason && gates.get(gateKey) && !gates.get(gateKey)!.outcome) return;
   const dir = jobDir(cfg, c.repo, c.issue);
   const status: { status?: string; step?: string; pr?: string; unresolved?: boolean } = readJobJson(join(dir, "status.json")) ?? {};
   let result: any = {};
@@ -838,13 +873,15 @@ async function finish(cfg: Config, c: Container, reason?: string) {
   let gateIssue: Issue | null = null; // für die Rückgabe unten wiederverwendet, kein zweites gh issue view
   if (!problem && c.phase === "build" && status.status === "accepting") {
     const sha = String(readJobJson(join(dir, "verify.json"))?.sha ?? "");
-    try {
-      // Rückgaben aus Gate und Abnahme seit der letzten Freigabe zählen gemeinsam gegen maxReworks (#94)
-      gateIssue = JSON.parse(await gh(["issue", "view", String(c.issue), "-R", c.repo, "--json", "number,title,body,url,labels,comments"])) as Issue;
-      gate = await runBuildGate(cfg, c.repo, c.issue, sha, reworksSinceApproval(gateIssue));
-    }
-    catch (e) { problem = redact(`Das Build-Gate konnte nicht laufen: ${String(e).slice(0, 500)}`); }
+    const task = gates.get(gateKey);
+    // Noch kein Gate für diesen Stand: im Hintergrund starten, Auswertung in einem späteren Durchlauf
+    if (!task || task.sha !== sha) { startBuildGate(cfg, c.repo, c.issue, sha); return; }
+    gates.delete(gateKey);
+    const outcome = task.outcome!;
+    if ("error" in outcome) problem = outcome.error;
+    else { gate = outcome.decision; gateIssue = outcome.issue; }
   }
+  else gates.delete(gateKey);
   const ended = !problem;
   const metricStatus = !ended ? "failed" : gate.next !== "continue" ? gate.status
     : status.status === "review" && status.unresolved ? "unresolved" : status.status;
@@ -1358,6 +1395,8 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
       if (status) await syncBoard(cfg, issue.url, status, step);
       continue;
     }
+    // Build-Gate für dieses Issue läuft (oder ist noch nicht ausgewertet): noch keine Abnahme starten
+    if (gates.has(crashKey(repo, issue.number))) continue;
     if (!status) { await setStage(repo, issue, "new"); }
     const current = stageOf(issue)!;
     await syncBoard(cfg, issue.url, current);
@@ -1425,9 +1464,13 @@ async function tick(cfg: Config) {
       log("finish:error", { repo: c.repo, issue: c.issue, error: String(e) });
     }
   }
-  containers = (await listContainers()).filter((c) => c.running);
+  const all = await listContainers();
+  // Gate-Ergebnis ohne liegenden Bau-Container (z. B. von Hand entfernt): verwerfen, sonst bliebe das Issue gesperrt
+  for (const [key, t] of gates) if (t.outcome && !all.some((c) => crashKey(c.repo, c.issue) === key)) gates.delete(key);
+  containers = all.filter((c) => c.running);
   const improving = await improveRunning(cfg);
-  const slots = { free: cfg.maxParallel - containers.length - (improving ? 1 : 0) };
+  // Ein laufendes Build-Gate belegt einen Platz wie ein Job (Docker-Build auf dem Server)
+  const slots = { free: cfg.maxParallel - containers.length - runningGates() - (improving ? 1 : 0) };
 
   // Vorschauen entfernter Repos vor den Repo-Durchläufen wegräumen, damit ihre Slots frei sind
   await cleanupOrphanPreviews(cfg).catch((e) => log("preview:error", { error: String(e) }));

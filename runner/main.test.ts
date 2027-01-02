@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, readFileSync, symlinkSync, writeFileSync, lstatSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, symlinkSync, writeFileSync, lstatSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -314,7 +314,7 @@ test("factory-verify: grün nur, wenn alle Checks bestehen", () => {
 
 // ---------- Auswertung eines beendeten Laufs (GitHub und Docker simuliert) ----------
 
-import { finish, loadConfig, tick } from "./main.ts";
+import { finish, loadConfig, settleBuildGates, tick } from "./main.ts";
 
 type Call = { cmd: string[]; stdin: string };
 const calls: Call[] = [];
@@ -326,6 +326,8 @@ let respond: ((cmd: string[]) => string | undefined) | null = null;
 let failing: ((cmd: string[]) => boolean) | null = null;
 /** Optional: simulierte Ausgabe auf stderr. */
 let stderrFor: ((cmd: string[]) => string | undefined) | null = null;
+/** Optional: simulierte Aufrufe, die erst enden, wenn das zurückgegebene Promise erfüllt ist (z. B. ein langer Build). */
+let holding: ((cmd: string[]) => Promise<void> | undefined) | null = null;
 (globalThis as any).Bun = {
   spawn(cmd: string[], opts: any) {
     const call: Call = { cmd, stdin: "" };
@@ -339,9 +341,10 @@ let stderrFor: ((cmd: string[]) => string | undefined) | null = null;
     const custom = respond?.(cmd);
     if (custom !== undefined) out = custom;
     const code = failing?.(cmd) ? 1 : 0;
+    const hold = holding?.(cmd);
     return {
       stdout: new Blob([out]).stream(), stderr: new Blob([stderrFor?.(cmd) ?? ""]).stream(), kill() {},
-      exited: (async () => { if (opts.stdin instanceof Blob) call.stdin = await opts.stdin.text(); return code; })(),
+      exited: (async () => { if (opts.stdin instanceof Blob) call.stdin = await opts.stdin.text(); if (hold) await hold; return code; })(),
     };
   },
 };
@@ -352,8 +355,11 @@ async function finishRun(phase: "check" | "build" | "accept", files: Record<stri
   mkdirSync(dir, { recursive: true });
   for (const [f, content] of Object.entries(files)) writeFileSync(join(dir, f), content);
   calls.length = 0;
-  await finish(config, { name: "sf-a-b-7", repo: "a/b", issue: 7, phase, mode: "new", running: false,
-    startedAt: "2026-11-11T10:00:00Z", finishedAt: "2026-11-11T10:05:00Z", exitCode }, reason);
+  const job = { name: "sf-a-b-7", repo: "a/b", issue: 7, phase, mode: "new", running: false,
+    startedAt: "2026-11-11T10:00:00Z", finishedAt: "2026-11-11T10:05:00Z", exitCode };
+  await finish(config, job, reason);
+  // Startet der Lauf ein Build-Gate, wertet wie im Runner ein späterer Durchlauf das Ergebnis aus
+  if (!existsSync(join(config.dataDir, "metrics.jsonl"))) { await settleBuildGates(); await finish(config, job, reason); }
   const metric = JSON.parse(readFileSync(join(config.dataDir, "metrics.jsonl"), "utf8").trim());
   const failedComment = calls.find((x) => x.cmd[1] === "issue" && x.cmd[2] === "comment")?.stdin ?? "";
   return { metric, failedComment, dir };
@@ -978,8 +984,23 @@ async function finishGate(repoFiles: Record<string, string>, docker: (cmd: strin
   };
   failing = (cmd) => cmd[0] === "docker" && !!docker(cmd).fail;
   try {
+    const config = cfg();
+    const dir = join(config.dataDir, "jobs", "a__b__7");
+    mkdirSync(dir, { recursive: true });
     const verify = JSON.stringify({ sha: headSha, ok: true, results: [{ name: "lint", exit: 0 }] });
-    const r = await finishRun("build", { "status.json": '{"status":"accepting","pr":"https://x/pull/1"}', "verify.json": verify, "claude.jsonl": result() });
+    writeFileSync(join(dir, "status.json"), '{"status":"accepting","pr":"https://x/pull/1"}');
+    writeFileSync(join(dir, "verify.json"), verify);
+    writeFileSync(join(dir, "claude.jsonl"), result());
+    const job = { name: "sf-a-b-7", repo: "a/b", issue: 7, phase: "build" as const, mode: "new", running: false,
+      startedAt: "2026-11-11T10:00:00Z", finishedAt: "2026-11-11T10:05:00Z", exitCode: 0 };
+    calls.length = 0;
+    // 1. Durchlauf startet das Gate im Hintergrund und kehrt zurück, ohne den Container wegzuräumen
+    await finish(config, job);
+    assert.ok(!calls.some((x) => x.cmd[0] === "docker" && x.cmd[1] === "rm"), "Container bleibt liegen, solange das Gate läuft");
+    await settleBuildGates();
+    // 2. Durchlauf wertet das Ergebnis aus
+    await finish(config, job);
+    const r = { metric: JSON.parse(readFileSync(join(config.dataDir, "metrics.jsonl"), "utf8").trim()) };
     const comments = calls.filter((x) => x.cmd[1] === "issue" && x.cmd[2] === "comment").map((x) => x.stdin);
     const labels = calls.filter((x) => x.cmd[1] === "issue" && x.cmd[2] === "edit").map((x) => argAfter(x.cmd, "--add-label"));
     const dockerCalls = calls.filter((x) => x.cmd[0] === "docker").map((x) => x.cmd);
@@ -1023,6 +1044,84 @@ test("Build-Gate im Lauf: Compose-Datei mit Build-Kontext außerhalb des Repos w
   assert.equal(r.metric.status, "working");
   assert.ok(!r.dockerCalls.some((c) => c[1] === "compose" && c.at(-1) === "build"));
   assert.match(r.comments[0], /außerhalb/);
+});
+
+test("Build-Gate blockiert den Runner nicht: während ein Gate baut, startet ein anderes Issue seinen Job (S-11)", async () => {
+  let release!: () => void;
+  const build = new Promise<void>((res) => { release = res; });
+  const config = cfg({ repos: ["a/b"], maxParallel: 3 });
+  const dir = join(config.dataDir, "jobs", "a__b__7");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "status.json"), '{"status":"accepting","pr":"https://x/pull/1"}');
+  writeFileSync(join(dir, "verify.json"), JSON.stringify({ sha: headSha, ok: true, results: [{ name: "lint", exit: 0 }] }));
+  writeFileSync(join(dir, "claude.jsonl"), result());
+  // Beendeter Bau-Container von #7, #7 steht auf accepting, #8 ist neu
+  const stopped = { Config: { Labels: { "sf.repo": "a/b", "sf.issue": "7", "sf.phase": "build", "sf.mode": "new" } },
+    State: { Running: false, StartedAt: "2026-11-11T10:00:00Z", FinishedAt: "2026-11-11T10:05:00Z", ExitCode: 0 } };
+  let removed = false;
+  openIssues = [{ ...newIssue(7), labels: [{ name: "factory:accepting" }] }, newIssue(8)];
+  respond = (cmd) => {
+    if (cmd[0] === "gh" && cmd[1] === "repo" && cmd[2] === "clone") { mkdirSync(cmd[4], { recursive: true }); writeFileSync(join(cmd[4], "Dockerfile"), "FROM alpine"); }
+    if (cmd[0] === "docker" && cmd[1] === "ps" && cmd.includes("label=software-factory=1")) return removed ? "" : "sf-a-b-7\n";
+    if (cmd[0] === "docker" && cmd[1] === "inspect" && cmd[2] === "sf-a-b-7") return JSON.stringify([stopped]);
+    if (cmd[0] === "docker" && cmd[1] === "rm" && cmd.includes("sf-a-b-7")) { removed = true; }
+    return undefined;
+  };
+  holding = (cmd) => (cmd[0] === "docker" && cmd[1] === "build" ? build : undefined);
+  const started = (n: number) => agentStarts().filter((c) => c.includes(`sf.issue=${n}`) && c.includes("software-factory=1"));
+  try {
+    calls.length = 0;
+    // tick kehrt zurück, obwohl der Build von #7 noch läuft
+    const t = await Promise.race([tick(config).then(() => "fertig"), new Promise((res) => setTimeout(() => res("hängt"), 2000))]);
+    assert.equal(t, "fertig");
+    assert.ok(calls.some((x) => x.cmd[0] === "docker" && x.cmd[1] === "build"), "Gate baut");
+    assert.equal(started(8).length, 1, "#8 startet seinen Prüf-Job, während das Gate von #7 baut");
+    assert.equal(started(7).length, 0, "für #7 startet keine Abnahme, solange das Gate läuft");
+    assert.ok(!removed, "Bau-Container von #7 bleibt bis zum Ergebnis liegen");
+    // Zweiter Durchlauf, Gate läuft weiter: wieder keine Abnahme für #7, kein neuer Build
+    calls.length = 0;
+    await tick(config);
+    assert.equal(started(7).length, 0);
+    assert.ok(!calls.some((x) => x.cmd[0] === "docker" && x.cmd[1] === "build"), "kein zweiter Build");
+    // Build fertig: der nächste Durchlauf wertet aus und räumt den Container weg
+    release();
+    await settleBuildGates();
+    calls.length = 0;
+    await tick(config);
+    assert.ok(removed, "nach dem Gate wird der Container weggeräumt");
+    const metric = JSON.parse(readFileSync(join(config.dataDir, "metrics.jsonl"), "utf8").trim());
+    assert.equal(metric.status, "accepting");
+  } finally { respond = null; holding = null; release(); }
+});
+
+test("Build-Gate: ein laufendes Gate belegt einen Platz aus maxParallel", async () => {
+  let release!: () => void;
+  const build = new Promise<void>((res) => { release = res; });
+  const config = cfg({ repos: ["a/b"], maxParallel: 1 });
+  const dir = join(config.dataDir, "jobs", "a__b__7");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "status.json"), '{"status":"accepting","pr":"https://x/pull/1"}');
+  writeFileSync(join(dir, "verify.json"), JSON.stringify({ sha: headSha, ok: true, results: [{ name: "lint", exit: 0 }] }));
+  writeFileSync(join(dir, "claude.jsonl"), result());
+  const stopped = { Config: { Labels: { "sf.repo": "a/b", "sf.issue": "7", "sf.phase": "build", "sf.mode": "new" } },
+    State: { Running: false, StartedAt: "2026-11-11T10:00:00Z", FinishedAt: "2026-11-11T10:05:00Z", ExitCode: 0 } };
+  openIssues = [{ ...newIssue(7), labels: [{ name: "factory:accepting" }] }, newIssue(8)];
+  respond = (cmd) => {
+    if (cmd[0] === "gh" && cmd[1] === "repo" && cmd[2] === "clone") { mkdirSync(cmd[4], { recursive: true }); writeFileSync(join(cmd[4], "Dockerfile"), "FROM alpine"); }
+    if (cmd[0] === "docker" && cmd[1] === "ps" && cmd.includes("label=software-factory=1")) return "sf-a-b-7\n";
+    if (cmd[0] === "docker" && cmd[1] === "inspect" && cmd[2] === "sf-a-b-7") return JSON.stringify([stopped]);
+    return undefined;
+  };
+  holding = (cmd) => (cmd[0] === "docker" && cmd[1] === "build" ? build : undefined);
+  try {
+    calls.length = 0;
+    await tick(config);
+    assert.equal(agentStarts().length, 0, "kein freier Platz, solange das Gate baut");
+  } finally {
+    holding = null; release(); await settleBuildGates();
+    await tick(config); // Ergebnis auswerten, damit kein Gate für a/b#7 in den nächsten Test hängt
+    respond = null;
+  }
 });
 
 test("loadConfig: Build-Gate-Zeitlimit wird übernommen, ungültige Werte fallen auf den Standard zurück", (t) => {

@@ -324,6 +324,8 @@ let openIssues: any[] = [];
 let respond: ((cmd: string[]) => string | undefined) | null = null;
 /** Optional: simulierte Aufrufe, die mit Exit-Code 1 scheitern. */
 let failing: ((cmd: string[]) => boolean) | null = null;
+/** Optional: simulierte Ausgabe auf stderr. */
+let stderrFor: ((cmd: string[]) => string | undefined) | null = null;
 (globalThis as any).Bun = {
   spawn(cmd: string[], opts: any) {
     const call: Call = { cmd, stdin: "" };
@@ -338,7 +340,7 @@ let failing: ((cmd: string[]) => boolean) | null = null;
     if (custom !== undefined) out = custom;
     const code = failing?.(cmd) ? 1 : 0;
     return {
-      stdout: new Blob([out]).stream(), stderr: new Blob([""]).stream(), kill() {},
+      stdout: new Blob([out]).stream(), stderr: new Blob([stderrFor?.(cmd) ?? ""]).stream(), kill() {},
       exited: (async () => { if (opts.stdin instanceof Blob) call.stdin = await opts.stdin.text(); return code; })(),
     };
   },
@@ -871,8 +873,8 @@ test("Build-Gate: mit docker-compose.FACTORY.yml wird der Compose-Stack gebaut, 
   const plan = buildGatePlan("Org/My.Repo", 117, SHA, files("docker-compose.FACTORY.yml", "Dockerfile"))!;
   assert.equal(plan.kind, "compose");
   assert.deepEqual(plan.build, ["docker", "compose", "-p", "sf-gate-org-my-repo-117", "-f", "docker-compose.FACTORY.yml", "build"]);
-  // Aufräumen: keine laufenden Container, keine gebauten Images des Gate-Projekts
-  assert.deepEqual(plan.cleanup, [["docker", "compose", "-p", "sf-gate-org-my-repo-117", "-f", "docker-compose.FACTORY.yml", "down", "--rmi", "local", "--volumes", "--remove-orphans"]]);
+  // Aufräumen: keine laufenden Container; die gebauten Images entfernt der Plan mit Override (composeGateOverride)
+  assert.deepEqual(plan.cleanup, [["docker", "compose", "-p", "sf-gate-org-my-repo-117", "-f", "docker-compose.FACTORY.yml", "down", "--volumes", "--remove-orphans"]]);
 });
 
 test("Build-Gate: ohne Compose-Datei wird das Dockerfile mit eigenem Tag pro Issue gebaut", () => {
@@ -1082,4 +1084,122 @@ test("Build-Gate: nach failed am Limit startet der Neuversuch wieder einen Bau (
   const i = issue([c("alex", `<!-- software-factory:${d.marker} -->\n${d.comment}`), c("alex", "Bitte .dockerignore prüfen")]);
   assert.deepEqual(lastFactoryMarker(i), { status: "failed", phase: "build" });
   assert.equal(humanCommentsSinceFactory(cfg(), i).length, 1);
+});
+
+// ---------- Build-Gate: Review-Befunde (Host-Images, Cache-Pfade, stderr, Zeitlimit) ----------
+
+test("Build-Gate: cache_to, lokales cache_from und tags im Compose-Build werden abgewiesen", () => {
+  const root = tmp();
+  const cfgOf = (build: any) => ({ services: { app: { build: { context: root, ...build } } } });
+  assert.match(composeGateViolation(cfgOf({ cache_to: ["type=local,dest=/etc/cron.d"] }), root)!, /cache_to/);
+  assert.match(composeGateViolation(cfgOf({ cache_to: ["type=registry,ref=ghcr.io/o/r:cache"] }), root)!, /cache_to/);
+  assert.match(composeGateViolation(cfgOf({ cache_from: ["type=local,src=/root/.ssh"] }), root)!, /cache_from/);
+  assert.match(composeGateViolation(cfgOf({ cache_from: ["TYPE=LOCAL,src=/root"] }), root)!, /cache_from/);
+  assert.equal(composeGateViolation(cfgOf({ cache_from: ["ghcr.io/o/r:cache", "type=registry,ref=ghcr.io/o/r:cache"] }), root), null);
+  assert.match(composeGateViolation(cfgOf({ tags: ["software-factory-job:latest"] }), root)!, /tags/);
+  assert.equal(composeGateViolation(cfgOf({ platforms: ["linux/amd64"], target: "prod", args: { A: "1" } }), root), null);
+});
+
+import { composeGateOverride } from "./main.ts";
+
+test("Build-Gate: jeder Compose-Dienst mit build bekommt einen eigenen Gate-Tag, Dienste ohne build bleiben unberührt", () => {
+  const config = { services: {
+    app: { build: { context: "/x" }, image: "software-factory-job:latest" },
+    "Web.UI": { build: "/x/web" },
+    db: { image: "postgres:16" },
+  } };
+  const plan = composeGateOverride(composePlan(), config, SHA, "/gate/o__r__117.override.yml");
+  assert.deepEqual(plan.override, { services: {
+    app: { image: "sf-gate-o-r-117-app:e6b756412345" },
+    "Web.UI": { image: "sf-gate-o-r-117-web-ui:e6b756412345" },
+  } });
+  assert.deepEqual(plan.build, ["docker", "compose", "-p", "sf-gate-o-r-117", "-f", "docker-compose.FACTORY.yml", "-f", "/gate/o__r__117.override.yml", "build"]);
+  // Aufräumen entfernt genau die Gate-Tags, nie postgres:16 oder das Job-Image
+  assert.deepEqual(plan.cleanup, [
+    ["docker", "compose", "-p", "sf-gate-o-r-117", "-f", "docker-compose.FACTORY.yml", "-f", "/gate/o__r__117.override.yml", "down", "--volumes", "--remove-orphans"],
+    ["docker", "image", "rm", "-f", "sf-gate-o-r-117-app:e6b756412345", "sf-gate-o-r-117-web-ui:e6b756412345"],
+  ]);
+});
+
+test("Build-Gate: Dienstnamen, die zum selben Tag führen, bekommen verschiedene Tags", () => {
+  const plan = composeGateOverride(composePlan(), { services: { a_b: { build: "/x" }, "a-b": { build: "/x" } } }, SHA, "/o.yml");
+  const tags = Object.values<any>(plan.override.services).map((s) => s.image);
+  assert.equal(new Set(tags).size, 2);
+});
+
+test("Build-Gate im Lauf: Compose-Dienst mit image: software-factory-job:latest überschreibt das Host-Image nicht", async () => {
+  let override = "";
+  const r = await finishGate({ "docker-compose.FACTORY.yml": "services: {}" }, (cmd) => {
+    if (cmd[1] === "compose" && cmd.includes("config")) {
+      return { out: JSON.stringify({ services: { app: { build: { context: "." }, image: "software-factory-job:latest" }, db: { image: "postgres:16" } } }) };
+    }
+    if (cmd[1] === "compose" && cmd.at(-1) === "build") {
+      const i = cmd.lastIndexOf("-f");
+      override = readFileSync(cmd[i + 1], "utf8");
+    }
+    return {};
+  });
+  assert.equal(r.metric.status, "accepting");
+  const tag = "sf-gate-a-b-7-app:" + headSha.slice(0, 12);
+  assert.deepEqual(JSON.parse(override), { services: { app: { image: tag } } });
+  assert.ok(r.dockerCalls.some((c) => c[1] === "image" && c[2] === "rm" && c.includes(tag)));
+  assert.ok(!r.dockerCalls.some((c) => c.includes("software-factory-job:latest") || c.includes("postgres:16")));
+});
+
+test("Build-Gate im Lauf: Warnungen von docker compose config auf stderr machen eine gültige Compose-Datei nicht ungültig", async () => {
+  stderrFor = (cmd) => cmd[1] === "compose" && cmd.includes("config")
+    ? 'WARN[0000] docker-compose.FACTORY.yml: the attribute `version` is obsolete\nWARN[0000] The "TOKEN" variable is not set. Defaulting to a blank string.\n' : undefined;
+  try {
+    const r = await finishGate({ "docker-compose.FACTORY.yml": "services: {}" }, (cmd) =>
+      cmd[1] === "compose" && cmd.includes("config") ? { out: JSON.stringify({ services: { app: { build: { context: "." } } } }) } : {});
+    assert.equal(r.metric.status, "accepting");
+    assert.deepEqual(r.comments, []);
+    assert.ok(r.dockerCalls.some((c) => c[1] === "compose" && c.at(-1) === "build"));
+  } finally { stderrFor = null; }
+});
+
+import { composeConfigCheck, gateExec } from "./main.ts";
+
+test("Build-Gate: Zeitlimit beendet den Befehl mit SIGTERM, dann SIGKILL, und hängt nicht an offen gehaltenen Pipes", async () => {
+  const signals: string[] = [];
+  const orig = (globalThis as any).Bun.spawn;
+  (globalThis as any).Bun.spawn = () => ({
+    // Enkelprozesse halten die Pipes offen: die Streams enden nie, exited löst nie auf
+    stdout: new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode("Step 3/9 ...\n")); } }),
+    stderr: new ReadableStream({}),
+    exited: new Promise(() => {}),
+    kill(sig?: string) { signals.push(sig ?? "SIGTERM"); },
+  });
+  try {
+    const r = await gateExec(["docker", "compose", "build"], tmp(), 20, 20);
+    assert.equal(r.timedOut, true);
+    assert.notEqual(r.exitCode, 0);
+    assert.deepEqual(signals, ["SIGTERM", "SIGKILL"]);
+    assert.match(r.output, /Step 3\/9/);
+  } finally { (globalThis as any).Bun.spawn = orig; }
+});
+
+test("Build-Gate: docker compose config – Zeitlimit heißt Zeitlimit, Fehler heißt ungültig, nur stdout wird gelesen", () => {
+  const root = tmp();
+  const ok = JSON.stringify({ services: { app: { build: { context: root } } } });
+  const timeout = composeConfigCheck({ exitCode: 137, timedOut: true, output: "", stdout: "" }, root, 2);
+  assert.ok("refused" in timeout);
+  if ("refused" in timeout) { assert.match(timeout.refused, /Zeitlimit von 2 Minuten/); assert.doesNotMatch(timeout.refused, /ungültig/); }
+  const bad = composeConfigCheck({ exitCode: 15, timedOut: false, output: "yaml: line 3", stdout: "" }, root, 2);
+  assert.ok("refused" in bad && /ungültig/.test(bad.refused));
+  const warned = composeConfigCheck({ exitCode: 0, timedOut: false, output: "WARN version is obsolete\n" + ok, stdout: ok }, root, 2);
+  assert.ok("config" in warned);
+  const outside = composeConfigCheck({ exitCode: 0, timedOut: false, output: "", stdout: JSON.stringify({ services: { app: { build: { context: "/" } } } }) }, root, 2);
+  assert.ok("refused" in outside && /außerhalb/.test(outside.refused));
+});
+
+test("Build-Gate: Neuversuch nach failed am Limit verweist auf den Gate-Kommentar, ein normaler Fehler-Neuversuch nicht", () => {
+  const d = buildGateDecision(composePlan(), failedBuild, { ...gateOpts, reworks: 2, maxReworks: 2 });
+  if (d.next !== "failed") return assert.fail("failed erwartet");
+  const gateFailed = issue([c("alex", `<!-- software-factory:${d.marker} -->\n${d.comment}`), c("alex", "Bitte .dockerignore prüfen")]);
+  const prompt = buildPrompt(cfg(), "a/b", gateFailed as any, "build", "retry", "https://x/pull/1");
+  assert.match(prompt, /Modus: Erneuter Versuch nach dem Build-Gate/);
+  assert.match(prompt, /„Build-Gate: Docker-Image baut nicht, Rückgaben aufgebraucht“/);
+  const ordinary = issue([c("alex", "<!-- software-factory:failed:build -->\n### ⚠️ Der Lauf wurde ohne gültiges Ergebnis beendet"), c("alex", "nochmal")]);
+  assert.match(buildPrompt(cfg(), "a/b", ordinary as any, "build", "retry"), /Modus: Erneuter Versuch nach einem Fehler/);
 });

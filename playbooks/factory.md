@@ -110,7 +110,7 @@ Zwischenstände meldest du in dieser Phase nicht. Am Ende meldest du genau einma
 - der Dienst war nur **simuliert** (Mock, In-Memory-Variante, abgefangene Requests),
 - der **echte Dienst ist im Container nicht verfügbar** (nicht erreichbar, nicht gestartet, fehlende Zugangsdaten).
 
-Schreib in den Bericht beim Szenario wörtlich `⚠️ nicht verifiziert` und danach, wogegen du stattdessen geprüft hast und was fehlte. Ein solches Szenario zählt als **nicht bestanden**: Es führt zu `rework` (letzte Runde: `unresolved`), nie zu `accepted`. `factory-report accepted` prüft das: Enthält der Bericht `⚠️ nicht verifiziert`, bricht es mit Fehler ab und meldet nichts. Verwende die Zeichenfolge deshalb nur für solche Szenarien.
+Schreib in den Bericht beim Szenario wörtlich `⚠️ nicht verifiziert` und danach, wogegen du stattdessen geprüft hast und was fehlte. Ein solches Szenario zählt als **nicht bestanden**: Es führt zu `rework` (letzte Runde: `unresolved`), nie zu `accepted`. `factory-report accepted` prüft das: Enthält der Bericht `⚠️ nicht verifiziert` (auch hervorgehoben oder groß geschrieben), bricht es mit Fehler ab und meldet nichts. Verwende die Zeichenfolge deshalb nur für solche Szenarien.
 
 ## Wiederaufnahme
 

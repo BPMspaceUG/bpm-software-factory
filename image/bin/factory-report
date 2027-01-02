@@ -11,7 +11,7 @@
 # Phase "Abnahme":  factory-report accepted  "<Zusammenfassung>" --pr <url> --body-file <abnahmebericht>
 #                   factory-report rework    "<Zusammenfassung der Befunde>" --body-file <befunde>
 #                   factory-report unresolved "<Zusammenfassung>" --pr <url> --body-file <bericht>   (nur letzte Runde: nicht bestanden, Mensch entscheidet)
-#                   Enthält der Bericht ein Szenario "⚠️ nicht verifiziert", weist accepted ihn ab (nur rework / unresolved).
+#                   Enthält der Bericht ein Szenario "⚠️ nicht verifiziert" (Groß-/Kleinschreibung und Markdown-Hervorhebung egal), weist accepted ihn ab (nur rework / unresolved).
 # Immer:            factory-report failed    "<Grund>"
 set -euo pipefail
 
@@ -43,7 +43,7 @@ if [ "${PHASE:-build}" = "accept" ] && { [ "$STATUS" = "checking" ] || { [ "$STA
 fi
 [ -n "$SUMMARY" ] || { echo "Zusammenfassung fehlt" >&2; exit 2; }
 # Gegen einen Ersatz oder ohne den echten Dienst geprüft heißt nicht bestanden: nie accepted (#92)
-if { [ "$STAGE" = "accepted" ] || [ "$STAGE" = "review" ]; } && [ -n "$BODY_FILE" ] && [ -f "$BODY_FILE" ] && grep -qE '⚠(️)? *nicht verifiziert' "$BODY_FILE"; then
+if { [ "$STAGE" = "accepted" ] || [ "$STAGE" = "review" ]; } && [ -n "$BODY_FILE" ] && [ -f "$BODY_FILE" ] && grep -qiE '⚠(️)?[[:space:]*_]*nicht[[:space:]*_]+verifiziert' "$BODY_FILE"; then
   echo "accepted abgewiesen: Der Bericht enthält ein Szenario \"⚠️ nicht verifiziert\" (gegen einen Ersatz oder ohne den echten Dienst geprüft). Das zählt als nicht bestanden. Melde stattdessen rework (in der letzten Runde unresolved) mit demselben Bericht." >&2
   exit 3
 fi

@@ -55,6 +55,19 @@ test("accepted erkennt den Marker auch ohne Emoji-Variantenselektor (⚠ nicht v
   assert.equal(r.read("status.json"), "");
 });
 
+test("accepted erkennt den Marker auch mit Markdown-Hervorhebung und Großschreibung", () => {
+  for (const line of ["⚠️ **nicht verifiziert**", "⚠️ Nicht verifiziert", "⚠️ _nicht verifiziert_", "**⚠️ NICHT VERIFIZIERT**", "⚠️ *Nicht* verifiziert"]) {
+    const r = run(ACCEPTED, CLEAN + `- S-3 ${line}: Dienst im Container nicht verfügbar.\n`);
+    assert.notEqual(r.code, 0, `${line}: ${r.out}`);
+    assert.equal(r.read("status.json"), "", line);
+  }
+});
+
+test("accepted ohne ⚠️-Marker bleibt erlaubt, auch wenn „verifiziert“ im Text steht", () => {
+  const r = run(ACCEPTED, CLEAN + "- S-3 ✅ verifiziert gegen den echten Dienst.\n");
+  assert.equal(r.code, 0, r.out);
+});
+
 test("rework mit demselben Bericht: wie bisher, Status working, Befunde im Kommentar", () => {
   const r = run(["rework", "S-2 nicht verifiziert", "--body-file", "@BERICHT"], UNVERIFIED);
   assert.equal(r.code, 0, r.out);

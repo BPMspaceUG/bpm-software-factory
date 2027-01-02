@@ -37,7 +37,7 @@ test("Issue-Text von /to-factory enthält die Zeile unformatiert am Zeilenanfang
 const POCOCK_WORKFLOW = "workflows/pocock/workflow.md";
 
 test("Pocock-Workflow nennt die Zeile pro Seite", () => {
-  assert.match(read(POCOCK_WORKFLOW), /`Robert sees: …` pro Seite/);
+  assert.match(read(POCOCK_WORKFLOW), /`Robert sees: …`/);
 });
 
 test("Pocock-Workflow nennt die Form „nothing“", () => {

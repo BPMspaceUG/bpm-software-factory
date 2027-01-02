@@ -21,7 +21,7 @@ disable-model-invocation: true
 
 3. **Doppelte Übergabe vermeiden:** `gh issue list --label factory --state open --search "<PROJ-X> in:title" --json number,title`. Gibt es schon ein offenes Issue, dessen Link zeigen und abbrechen.
 
-4. **`Robert sees:`-Zeile(n) aus der Spec holen:** `grep '^Robert sees: ' features/<ordner>/spec.md`. Fehlen sie (ältere Specs), den Nutzer fragen, was Robert sehen wird, und erst mit seiner Antwort weitermachen; sie kommt in den Issue-Text, die Spec bleibt unverändert. Form: `SEE-CHECK.md` im Skill `c-bpm-sk-next-step`.
+4. **`Robert sees:`-Zeile(n) aus der Spec holen:** `grep '^Robert sees: ' features/<ordner>/spec.md`. Fehlen sie (ältere Specs), den Nutzer fragen, was Robert sehen wird, und erst mit seiner Antwort weitermachen; sie kommt in den Issue-Text, die Spec bleibt unverändert. Stehen noch Platzhalter aus der Vorlage da (`/seite`, `…`) oder `Robert sees: nothing` neben einer Seiten-Zeile, ebenfalls nicht übergeben: Der Nutzer muss zuerst die Spec berichtigen (danach zurück zu Schritt 2). Form: `SEE-CHECK.md` im Skill `c-bpm-sk-next-step`.
 
 5. **Issue anlegen:**
    - Titel: `<PROJ-X>: <Feature-Name aus der Spec>`

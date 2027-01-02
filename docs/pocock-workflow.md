@@ -11,7 +11,7 @@ Mit diesem Umbau arbeitet deine Factory nach dem Entwicklungsworkflow von **Matt
   1. **Prüfung:** Ist die Spec vollständig, prüfbar und passt sie zum Stack? Bei Unklarheiten fragt die Factory im Issue nach.
   2. **`/to-tickets`:** zerlegt die Spec in Tickets (Sub-Issues mit Abhängigkeiten). Die Zerlegung entscheidet der Agent selbst und schreibt sie zur Info ins Issue.
   3. **`/implement-spec`:** setzt die Tickets mit Sub-Agents um, testgetrieben, mit `/code-review` am Ende, und öffnet einen Pull Request im Format von Matts Skill `pr`.
-  4. **Abschluss:** Pflicht-Checks auf dem gepushten Stand, dann die **unabhängige Abnahme** durch einen zweiten Agent.
+  4. **Abschluss:** Versionsmarker (siehe [README](../README.md#versionsmarker)), Pflicht-Checks auf dem gepushten Stand, dann die **unabhängige Abnahme** durch einen zweiten Agent.
 - **Am Ende wieder du:** Pull Request prüfen, mergen, danach `/retro` (oder der Verbesserungs-Lauf der Factory).
 
 Voraussetzung: Deine Factory läuft bereits (siehe [hostinger-vps-setup.md](hostinger-vps-setup.md)), und auf deinem Rechner hast du Claude Code und die GitHub CLI (`gh`, ab Version 2.94).
@@ -127,5 +127,6 @@ Der Code des Umbaus bleibt drin, nur der Workflow wechselt.
 - **Matts Skills, die nur Menschen starten dürfen** (`/to-tickets`, `/implement-spec`, `/implement`), startet die Factory selbst, jeweils mit eigenem Aufruf und frischem Kontext. Ein Agent kann sie nicht von sich aus aufrufen.
 - **Die Zerlegung in Tickets fragt nicht nach.** In Matts Original segnest du sie im Chat ab. In der Factory entscheidet der Agent und schreibt die Zerlegung nur zur Info ins Issue.
 - **Tickets bekommen kein Factory-Label.** Sie werden zusammen mit ihrer Spec in einem Lauf umgesetzt und beim Merge des Pull Requests geschlossen.
+- **Versionsmarker:** Willst du selbst bestimmen, welche Stelle der Version steigt, schreib eine eigene Zeile ins Spec-Issue, z. B. ``Marker: `#minor` ``. Sonst entscheidet die Art der Änderung. Details, auch zur Squash-Einstellung des Repos: [README](../README.md#versionsmarker).
 - **Limits:** Sub-Agents arbeiten parallel. Das geht schneller, verbraucht aber auch schneller deine Claude-Limits.
 - **Getestet:** Ubuntu 24.04 auf einem Hostinger KVM 2, Next.js-Projekt, Spec mit einem Ticket. Größere Specs mit vielen Tickets sind vorgesehen, aber noch wenig erprobt.

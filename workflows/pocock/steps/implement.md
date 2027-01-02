@@ -4,5 +4,6 @@ Du läufst unbeaufsichtigt in der Software Factory, auf dem Branch `factory/$ISS
 
 - Setze genau das um, auf demselben Branch, mit `/tdd` wo sinnvoll und `/code-review` zum Schluss.
 - Commit und `git push`. Keinen neuen PR öffnen, nie in den Standard-Branch mergen.
+- Versionsmarker in Commit-Nachrichten nur in Backticks (Regel 9 im Playbook, auch für Sub-Agents, die committen). Den passenden setzt der Abschluss-Schritt.
 - Den Text des Spec-Issues nie ändern.
 - Nie im Chat fragen. Bei echter Unklarheit `factory-report question "…" --question "…"` und beenden.

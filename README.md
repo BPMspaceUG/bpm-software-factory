@@ -163,6 +163,35 @@ Die Factory liest `.factory/setup.json` im Ziel-Repo:
 
 `/init` legt sie passend zum Stack an. Braucht dein Stack eine andere Laufzeit als Node oder Python, ergänzt `/init` eine `.factory/Dockerfile`, die auf dem Factory-Image aufbaut.
 
+## Versionsmarker
+
+In jedem Pull Request der Factory endet die Nachricht mindestens eines Commits mit einem Versionsmarker. Beim Merge erhöht der Release-Workflow des Projekts (Skill `c-bpm-sk-release-version`) danach die Version `X.Y.Z`:
+
+| Marker | Art der Änderung | erhöht |
+|---|---|---|
+| `#major` | inkompatible Änderung | `X` |
+| `#minor` | neues Verhalten | `Y` |
+| `#patch` | Fix | `Z` |
+
+**Selbst bestimmen:** Schreib eine eigene Zeile ins Issue oder in einen Kommentar, mit oder ohne Backticks:
+
+```
+Marker: `#minor`
+```
+
+Sie gewinnt über die Art der Änderung. Ein Kommentar schlägt den Issue-Text, der letzte gilt; es zählen nur Kommentare von Personen, auf die die Factory hört (`allowedUsers`). Erklärt ein Issue mehrere Marker nur oder widersprechen sich die Zeilen, ist nichts gewählt.
+
+**So setzt ihn die Factory:** Vor dem letzten `factory-verify` ruft der Agent `factory-version-marker` auf. Fehlt der passende Marker am Ende eines Commits, kommt ein leerer Commit dazu, ohne umgeschriebene Historie und ohne Force-Push. Braucht eine spätere Nacharbeit einen höheren Marker, kommt noch einer dazu. Ein Versions-Tag setzt die Factory nie.
+
+**Andere Marker nur in Backticks:** Der Release-Workflow nimmt den höchsten Marker irgendwo in allen Commit-Nachrichten. Auch der PR-Titel zählt, wenn der Merge ihn in die Nachricht übernimmt. Achte darauf, wenn du den PR-Titel oder die Merge-Nachricht änderst.
+
+**Squash im Ziel-Repo:** Ein Merge-Commit behält die Commits des Branches. Ein Squash behält ihre Nachrichten nur, wenn das Repo so eingestellt ist (`squash_merge_commit_message` = `COMMIT_MESSAGES`), sonst geht der Marker verloren und die Änderung zählt als `#patch`. Prüfen und setzen:
+
+```bash
+gh api repos/OWNER/REPO --jq .squash_merge_commit_message
+gh api -X PATCH repos/OWNER/REPO -f squash_merge_commit_title=COMMIT_OR_PR_TITLE -f squash_merge_commit_message=COMMIT_MESSAGES
+```
+
 ## Claude-Abo: was ist erlaubt?
 
 Die Factory startet die **unveränderte, offizielle Claude Code CLI** auf deinem eigenen Server. Angemeldet wird mit deinem eigenen Abo über `claude setup-token`, den Weg, den Anthropic für Skripte und CI dokumentiert ([Authentication](https://code.claude.com/docs/en/authentication)). Das Repo speichert oder teilt keine fremden Logins.

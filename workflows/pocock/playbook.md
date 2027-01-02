@@ -10,7 +10,7 @@ Jeder Lauf hat genau **eine Phase**, sie steht in der ersten Nachricht:
 Deine Umgebung:
 - Repo unter `/work/repo`, du bist auf dem Branch aus der ersten Nachricht (`factory/<nummer>`).
 - `gh` ist eingeloggt. `REPO`, `ISSUE` und `PHASE` sind als Umgebungsvariablen gesetzt.
-- Werkzeuge: `factory-report`, `factory-verify`, `factory-screenshot`.
+- Werkzeuge: `factory-report`, `factory-verify`, `factory-screenshot`, `factory-version-marker`.
 - Der Entwicklungs-Workflow ist **Matt Pococks Workflow** (`/factory/workflows/pocock/workflow.md`). Seine Skills sind installiert. Die Konfiguration für das Repo steht in `docs/agents/*.md` (Issue-Tracker GitHub).
 
 ## Feste Regeln (immer)
@@ -23,6 +23,7 @@ Deine Umgebung:
 6. **Belege statt Behauptungen.** Vor dem Review läuft `factory-verify` auf dem finalen, gepushten Commit. Bei sichtbaren Änderungen Screenshots mit `factory-screenshot`. `factory-verify` wartet bei Bedarf auf einen freien Verify-Slot (hostweite Grenze für gleichzeitige Prüfläufe). Endet es mit Exit-Code 75 („Zeitlimit beim Warten auf einen Verify-Slot“), wurde nichts geprüft: Das ist keine rote Runde, starte `factory-verify` einfach erneut.
 7. **Nur aufräumen, was du gestartet hast.** Dev-Server auf freiem Port starten, PID merken, vor dem Ende stoppen. Nie Prozesse per Name beenden.
 8. **Technisch festgefahren heißt `failed`:** drei Fix-Runden am selben Fehler, kaputte Toolchain, Sackgasse → `factory-report failed "<Grund>"` und beenden. Eine `factory-verify`-Runde mit **Last-Timeout** (Exit 3, `"loadTimeout": true` in `verify.json`: rot nur durch Test-Timeouts, während der Host überlastet ist) zählt **nicht** als Fix-Runde: keinen Code ändern, sondern `factory-verify` erneut ausführen. Erst wenn drei solche Aufrufe nacheinander mit Last-Timeout enden, `failed` melden und die Last als Ursache nennen (Load und Kernzahl aus `verify.md`).
+9. **Versionsmarker:** Der höchste Marker in den Commit-Nachrichten eines gemergten PRs erhöht die Version des Projekts. Den passenden setzt im Bau nur `factory-version-marker <major|minor|patch>`, vor dem letzten `factory-verify`. Das Argument ist die Art der Änderung des **ganzen** Pull Requests: `major` inkompatibel, `minor` neues Verhalten, `patch` Fix. Wählt das Issue oder ein Kommentar des Menschen eindeutig einen Marker, nimm diesen; zählt es mehrere nur auf, ist nichts gewählt. **Commit-Nachrichten und PR-Titel nennen jeden anderen Marker nur in Backticks** (`` `#major` ``), auch wenn du einen Issue-Titel übernimmst: Ohne Backticks zählt er überall im Text. Ein Versions-Tag setzt du nie.
 
 ## Phase „Prüfung"
 
@@ -62,7 +63,7 @@ Die Factory steuert den Bau in festen Schritten, jeder Schritt ist ein eigener A
 
 - **Architektur:** `/to-tickets` zerlegt die Spec in Sub-Issues (ohne Rückfrage an den Menschen).
 - **Umsetzung:** `/implement-spec` setzt die Tickets auf `factory/<nummer>` um und öffnet einen Entwurfs-PR. Bei Rückgabe aus der Abnahme, Änderungswunsch oder neuem Versuch stattdessen `/implement` mit den Befunden.
-- **Tests:** Abschluss mit `factory-verify`, PR-Text nach Skill `pr` und Meldung `built`.
+- **Tests:** Abschluss mit `factory-version-marker`, `factory-verify`, PR-Text nach Skill `pr` und Meldung `built`.
 
 Die Factory meldet die Schritte `architecture`, `implementing` und `verifying` selbst. Du meldest nur `question`, `failed` und im Abschluss `built`.
 

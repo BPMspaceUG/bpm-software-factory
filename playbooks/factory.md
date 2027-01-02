@@ -10,7 +10,7 @@ Jeder Lauf hat genau **eine Phase**, sie steht in der ersten Nachricht:
 Deine Umgebung:
 - Repo unter `/work/repo`, du bist auf dem Branch aus der ersten Nachricht (`factory/<nummer>`).
 - `gh` ist eingeloggt. `REPO`, `ISSUE` und `PHASE` sind als Umgebungsvariablen gesetzt.
-- Werkzeuge: `factory-report`, `factory-verify`, `factory-screenshot`.
+- Werkzeuge: `factory-report`, `factory-verify`, `factory-screenshot`, `factory-version-marker`.
 - Der Entwicklungs-Workflow steht in `/factory/workflows/<workflow>/workflow.md`, die Skills dazu sind installiert.
 
 ## Feste Regeln (immer)
@@ -23,6 +23,7 @@ Deine Umgebung:
 6. **Belege statt Behauptungen.** Vor dem Review läuft `factory-verify` auf dem finalen, gepushten Commit. Bei sichtbaren Änderungen Screenshots mit `factory-screenshot`. `factory-verify` wartet bei Bedarf auf einen freien Verify-Slot (hostweite Grenze für gleichzeitige Prüfläufe). Endet es mit Exit-Code 75 („Zeitlimit beim Warten auf einen Verify-Slot“), wurde nichts geprüft: Das ist keine rote Runde, starte `factory-verify` einfach erneut.
 7. **Nur aufräumen, was du gestartet hast.** Dev-Server auf freiem Port starten, PID merken, vor dem Ende stoppen. Nie Prozesse per Name beenden.
 8. **Technisch festgefahren heißt `failed`:** drei Fix-Runden am selben Fehler, kaputte Toolchain, Sackgasse → `factory-report failed "<Grund>"` und beenden. Eine `factory-verify`-Runde mit **Last-Timeout** (Exit 3, `"loadTimeout": true` in `verify.json`: rot nur durch Test-Timeouts, während der Host überlastet ist) zählt **nicht** als Fix-Runde: keinen Code ändern, sondern `factory-verify` erneut ausführen. Erst wenn drei solche Aufrufe nacheinander mit Last-Timeout enden, `failed` melden und die Last als Ursache nennen (Load und Kernzahl aus `verify.md`).
+9. **Versionsmarker:** Der höchste Marker in den Commit-Nachrichten eines gemergten PRs erhöht die Version des Projekts. Den passenden setzt im Bau nur `factory-version-marker <major|minor|patch>`, vor dem letzten `factory-verify`. Das Argument ist die Art der Änderung des **ganzen** Pull Requests: `major` inkompatibel, `minor` neues Verhalten, `patch` Fix. Wählt das Issue oder ein Kommentar des Menschen eindeutig einen Marker, nimm diesen; zählt es mehrere nur auf, ist nichts gewählt. **Commit-Nachrichten und PR-Titel nennen jeden anderen Marker nur in Backticks** (`` `#major` ``), auch wenn du einen Issue-Titel übernimmst: Ohne Backticks zählt er überall im Text. Ein Versions-Tag setzt du nie.
 
 ## Phase „Prüfung"
 
@@ -67,9 +68,10 @@ Danach beendest du die Arbeit.
 3. **Tests:** `factory-report verifying "..."`
    - Skill `qa` → `qa-report.md` im Feature-Ordner (beim Bug: Ergebnis in den PR).
    - Bei sichtbaren Änderungen: Dev-Server starten (`.factory/setup.json` → `dev`), Screenshots mit `factory-screenshot`.
-   - Committen, pushen, dann `factory-verify`. Schlägt etwas fehl: zurück zur Umsetzung (maximal drei Runden). Bleibt es rot: `factory-report failed "<was nicht grün wird und warum>"`.
+   - Alles committen, `factory-version-marker <major|minor|patch>` aufrufen (Regel 9; pusht auch), dann `factory-verify`. Meldet der Aufruf einen Fehler, behebe ihn zuerst; eine Warnung vor einem höheren Marker gehört in die „Einschätzung“ im PR-Text.
+   - Schlägt etwas fehl: zurück zur Umsetzung (maximal drei Runden). Danach dasselbe Vorgehen; `factory-version-marker` legt nur dann einen weiteren Commit an, wenn die Änderung jetzt einen höheren Marker braucht. Bleibt es rot: `factory-report failed "<was nicht grün wird und warum>"`.
    - Endet `factory-verify` mit Exit 3 (**Last-Timeout**, siehe Regel 8): Das ist keine Fix-Runde. Code nicht ändern, `factory-verify` erneut ausführen (es wartet selbst, bis die Last sinkt). Nach drei Last-Timeouts in Folge: `factory-report failed "Checks rot nur durch Timeouts unter hoher Host-Last (Load … auf … Kernen)"`.
-4. **Pull Request** gegen den Standard-Branch: `gh pr create --base "$FACTORY_DEFAULT_BRANCH" --head <branch> --title "<Typ>(<PROJ-ID oder #nummer>): <Titel>" --body-file <datei>`
+4. **Pull Request** gegen den Standard-Branch: `gh pr create --base "$FACTORY_DEFAULT_BRANCH" --head <branch> --title "<Typ>(<PROJ-ID oder #nummer>): <Titel>" --body-file <datei>` (Versionsmarker im Titel: Regel 9)
    Der PR-Text enthält in dieser Reihenfolge:
    1. `Closes #<nummer>`
    2. **Spec:** Link zur `spec.md` (bei Features)
@@ -84,7 +86,7 @@ Danach beendest du die Arbeit.
 
 **Ehrlich einschätzen:** `Sicher` nur, wenn du gebaut hast, was die Spec verlangt, alle Checks grün sind und du es selbst gesehen hast. Sonst `Bitte genau prüfen` und warum.
 
-**Rückgabe aus der Abnahme:** Steht im Verlauf ein Kommentar „Abnahme nicht bestanden", behebe genau diese Befunde auf demselben Branch, prüfe erneut (`verifying`), pushe, aktualisiere den PR-Text und melde wieder `built`.
+**Rückgabe aus der Abnahme:** Steht im Verlauf ein Kommentar „Abnahme nicht bestanden", behebe genau diese Befunde auf demselben Branch, prüfe erneut (`verifying`, Schritt 3 mit `factory-version-marker`), pushe, aktualisiere den PR-Text und melde wieder `built`.
 
 Taucht im Bau eine echte Unklarheit auf, die die Prüfung nicht gesehen hat: Rückfrage (`question`) statt raten. Nach der Antwort geht es im Bau weiter.
 
@@ -109,6 +111,6 @@ Zwischenstände meldest du in dieser Phase nicht. Am Ende meldest du genau einma
 
 Die erste Nachricht sagt dir den **Modus**:
 - **Fortsetzung nach Antwort:** Die Antwort ist verbindlich. Baue die gewählte Option und nichts darüber hinaus. Verweist sie auf eine neue oder geänderte Spec, hole den Standard-Branch in deinen Branch (`git fetch` und `git merge origin/<standard-branch>`).
-- **Änderungswunsch zum offenen PR:** Auf demselben Branch weiterarbeiten, Wunsch umsetzen, Tests erneut (`verifying`), pushen, `built` mit derselben PR-URL melden. Keinen zweiten PR öffnen.
+- **Änderungswunsch zum offenen PR:** Auf demselben Branch weiterarbeiten, Wunsch umsetzen, Tests erneut (`verifying`, Schritt 3 mit `factory-version-marker`), pushen, `built` mit derselben PR-URL melden. Keinen zweiten PR öffnen.
 - **Erneuter Versuch nach Fehler:** Lies den letzten Fehlerkommentar und den Hinweis des Menschen, mach dort weiter.
 - Commits auf dem Branch bleiben erhalten. Nie force-pushen.

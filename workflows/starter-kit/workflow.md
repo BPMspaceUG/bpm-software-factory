@@ -33,7 +33,7 @@ features/
 - **Bau** (startet automatisch, sobald ein Platz frei ist)
   - Schritt **Architektur** → Skill `architecture` → `design.md` (Bug: reproduzieren, roter Test)
   - Schritt **Umsetzung** → Skill `build` (Bug: Fix)
-  - Schritt **Tests** → Skill `qa` → `qa-report.md`
+  - Schritt **Tests** → Skill `qa` → `qa-report.md`, dann Versionsmarker mit `factory-version-marker` (Regel: README, „Versionsmarker“) und `factory-verify`
   - Ergebnis: Pull Request → **Abnahme**
 - **Abnahme** (eigener Lauf, neuer Agent, entwickelt nichts)
   - Kennt nur Spec, Testszenarien und den PR-Branch. Startet die App und testet jedes Szenario im Browser.

@@ -1091,7 +1091,11 @@ test("Build-Gate blockiert den Runner nicht: während ein Gate baut, startet ein
     assert.ok(removed, "nach dem Gate wird der Container weggeräumt");
     const metric = JSON.parse(readFileSync(join(config.dataDir, "metrics.jsonl"), "utf8").trim());
     assert.equal(metric.status, "accepting");
-  } finally { respond = null; holding = null; release(); }
+  } finally {
+    holding = null; release(); await settleBuildGates();
+    await tick(config).catch(() => {}); // Ergebnis auswerten, damit kein Gate für a/b#7 in den nächsten Test hängt
+    respond = null;
+  }
 });
 
 test("Build-Gate: ein laufendes Gate belegt einen Platz aus maxParallel", async () => {

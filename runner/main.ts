@@ -758,15 +758,15 @@ async function runBuildGate(cfg: Config, repo: string, issue: number, sha: strin
 // das Ergebnis aus, sobald es da ist. Andere Issues und Repos laufen währenddessen normal weiter.
 // Nach einem Neustart des Runners ist die Liste leer, das Gate startet dann für den liegenden Container neu.
 type GateOutcome = { issue: Issue; decision: GateDecision } | { error: string };
-type GateTask = { sha: string; startedAt: number; done: Promise<void>; outcome?: GateOutcome };
+type GateTask = { sha: string; done: Promise<void>; outcome?: GateOutcome };
 const gates = new Map<string, GateTask>(); // Schlüssel: crashKey(repo, issue)
 
 /** Laufende Gates (noch ohne Ergebnis): belegen je einen Platz aus maxParallel. */
 const runningGates = () => [...gates.values()].filter((t) => !t.outcome).length;
 
 /** Startet das Gate im Hintergrund. Wirft nie; Fehler landen als { error } im Ergebnis. */
-function startBuildGate(cfg: Config, repo: string, issue: number, sha: string): GateTask {
-  const task = { sha, startedAt: Date.now() } as GateTask;
+function startBuildGate(cfg: Config, repo: string, issue: number, sha: string): void {
+  const task: GateTask = { sha, done: Promise.resolve() };
   task.done = (async () => {
     try {
       // Rückgaben aus Gate und Abnahme seit der letzten Freigabe zählen gemeinsam gegen maxReworks (#94)
@@ -778,7 +778,6 @@ function startBuildGate(cfg: Config, repo: string, issue: number, sha: string): 
   })();
   gates.set(crashKey(repo, issue), task);
   log("gate:started", { repo, issue, sha });
-  return task;
 }
 
 /** Für Tests: wartet, bis alle laufenden Gates ein Ergebnis haben. */
@@ -847,7 +846,8 @@ export function subagentStopCause(stop: SubagentStop, stream: string): string {
 async function finish(cfg: Config, c: Container, reason?: string) {
   const gateKey = crashKey(c.repo, c.issue);
   // Build-Gate läuft noch: Container liegen lassen, nächster Durchlauf schaut wieder
-  if (!reason && gates.get(gateKey) && !gates.get(gateKey)!.outcome) return;
+  const pendingGate = gates.get(gateKey);
+  if (!reason && pendingGate && !pendingGate.outcome) return;
   const dir = jobDir(cfg, c.repo, c.issue);
   const status: { status?: string; step?: string; pr?: string; unresolved?: boolean } = readJobJson(join(dir, "status.json")) ?? {};
   let result: any = {};
@@ -881,7 +881,7 @@ async function finish(cfg: Config, c: Container, reason?: string) {
     if ("error" in outcome) problem = outcome.error;
     else { gate = outcome.decision; gateIssue = outcome.issue; }
   }
-  else gates.delete(gateKey);
+  else if (gates.get(gateKey)?.outcome) gates.delete(gateKey); // fertiges Gate eines überholten Stands verwerfen
   const ended = !problem;
   const metricStatus = !ended ? "failed" : gate.next !== "continue" ? gate.status
     : status.status === "review" && status.unresolved ? "unresolved" : status.status;

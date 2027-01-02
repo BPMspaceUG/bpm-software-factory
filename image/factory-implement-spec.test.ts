@@ -9,6 +9,10 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileS
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+// Läuft dieser Test selbst unter factory-verify, hält der äußere Lauf den Verify-Slot des Hosts.
+// Geerbt würden die inneren Läufe auf genau diesen Slot warten (Deadlock bei einem Slot).
+delete process.env.FACTORY_VERIFY_SLOTS_DIR;
+
 const BIN = join(import.meta.dirname, "bin");
 const STOP = 'Background tasks still running 10m after the last turn (subagent "Implement ticket #93"); stopping them.';
 const GIT_ENV = { GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t", GIT_CONFIG_GLOBAL: "/dev/null" };

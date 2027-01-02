@@ -12,6 +12,10 @@ import {
   previewHash, previewNotice, previewPassword, readJobFile, redact, reworksSinceApproval, setFactoryLogin, writeJobFile, type Config,
 } from "./main.ts";
 
+// Läuft dieser Test selbst unter factory-verify, hält der äußere Lauf den Verify-Slot des Hosts.
+// Geerbt würden die inneren Läufe auf genau diesen Slot warten (Deadlock bei einem Slot).
+delete process.env.FACTORY_VERIFY_SLOTS_DIR;
+
 const tmp = () => mkdtempSync(join(tmpdir(), "sf-test-"));
 const cfg = (extra: Partial<Config> = {}): Config => ({
   repos: [], label: "factory", maxParallel: 1, model: "opus", workflow: "starter-kit", pollSeconds: 60,

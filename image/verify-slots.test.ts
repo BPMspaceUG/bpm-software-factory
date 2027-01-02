@@ -8,6 +8,10 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileS
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+// Läuft dieser Test selbst unter factory-verify, hält der äußere Lauf den Verify-Slot des Hosts.
+// Geerbt würden die inneren Läufe auf genau diesen Slot warten (Deadlock bei einem Slot).
+delete process.env.FACTORY_VERIFY_SLOTS_DIR;
+
 const VERIFY = join(import.meta.dirname, "bin", "factory-verify");
 const tmp = () => mkdtempSync(join(tmpdir(), "sf-slots-"));
 

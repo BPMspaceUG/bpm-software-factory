@@ -35,7 +35,8 @@ function runVerify(checks: Record<string, string>, opts: { load: number; cpus?: 
   const r = spawnSync("bash", [VERIFY], {
     encoding: "utf8",
     env: {
-      ...process.env, FACTORY_WORK: work, WORK: work,
+      // Kein geerbter Verify-Slot: Läuft der Test in factory-verify, hält dieses den Slot schon selbst
+      ...process.env, FACTORY_VERIFY_SLOTS_DIR: "", FACTORY_WORK: work, WORK: work,
       FACTORY_LOADAVG_FILE: loadFile, FACTORY_HOST_CPUS: String(opts.cpus ?? 8),
       FACTORY_VERIFY_LOAD_RETRIES: String(opts.retries ?? 2),
       FACTORY_LOAD_WAIT_MAX: "1", FACTORY_LOAD_WAIT_POLL: "0.1",

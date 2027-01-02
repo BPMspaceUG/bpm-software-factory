@@ -25,9 +25,9 @@ function workWith(checks: Record<string, string>) {
 
 type Run = { code: number | null; out: string; work: string };
 
-/** Startet factory-verify asynchron, damit mehrere Läufe gleichzeitig laufen können. */
+/** Startet factory-verify asynchron, damit mehrere Läufe gleichzeitig laufen können. Erbt keinen Verify-Slot: Läuft der Test in factory-verify, hält dieses ihn schon. */
 function startVerify(work: string, env: Record<string, string>) {
-  const p = spawn("bash", [VERIFY], { env: { ...process.env, FACTORY_WORK: work, ...env }, detached: true });
+  const p = spawn("bash", [VERIFY], { env: { ...process.env, FACTORY_VERIFY_SLOTS_DIR: "", FACTORY_WORK: work, ...env }, detached: true });
   let out = "";
   p.stdout.on("data", (d) => { out += d; });
   p.stderr.on("data", (d) => { out += d; });

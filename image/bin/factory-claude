@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+# Ein Claude-Code-Aufruf eines Factory-Jobs (vom Entrypoint genutzt, nicht vom Agenten).
+# Hängt stdout (stream-json) an $FACTORY_WORK/claude.jsonl und stderr an $FACTORY_WORK/claude.err an.
+#
+#   factory-claude "<prompt>"      (braucht FACTORY_PLAYBOOK und MODEL)
+#
+# Hintergrund-Sub-Agents: Läuft nach dem letzten Turn noch ein Sub-Agent, meldet Claude Code nach 10 Minuten
+#   Background tasks still running 10m after the last turn (subagent "…"); stopping them. …
+# und soll sich danach beenden. Hängt der Aufruf trotzdem weiter, beendet factory-claude ihn nach
+# FACTORY_BG_STOP_GRACE_SECONDS (Standard 120 s) selbst, statt bis zum Job-Zeitlimit zu warten.
+# Das Limit selbst bleibt an (CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS wird nicht auf 0 gesetzt).
+#
+# Jeder erkannte Stopp wird in $FACTORY_WORK/subagent-stop.json festgehalten (für spätere Schritte desselben Jobs
+# und den Runner): {subagent, ticket, message, killed, grace_seconds, step, cause, at}. ticket = Nummer aus dem Namen
+# des Sub-Agents ("Implement ticket #93" → 93) oder null; step = $FACTORY_STEP (z. B. implement-spec).
+#
+# Beendet sich Claude Code nach der Meldung selbst, bekommt die Akte zusätzlich exit = dessen Exit-Code (killed: false).
+#
+# Exit-Code: der von Claude Code; 75 (STOP_EXIT), wenn nach einer Stopp-Meldung kein Erfolg folgt: factory-claude hat
+# den hängenden Aufruf selbst beendet, oder Claude Code hat sich danach mit einem Fehler beendet. Endet Claude Code
+# nach der Meldung mit 0, bleibt es bei 0 (die Akte steht trotzdem da, z. B. für factory-implement-spec).
+set -uo pipefail
+
+PROMPT="${1:?Prompt fehlt}"
+WORKDIR="${FACTORY_WORK:-/work}"
+: "${FACTORY_PLAYBOOK:?}" "${MODEL:?}"
+GRACE="${FACTORY_BG_STOP_GRACE_SECONDS:-120}"
+POLL="${FACTORY_BG_STOP_POLL_SECONDS:-5}"
+STOP_EXIT=75
+OUT="$WORKDIR/claude.jsonl"; ERR="$WORKDIR/claude.err"; STOP_FILE="$WORKDIR/subagent-stop.json"
+touch "$OUT" "$ERR"
+# Nur die Ausgabe dieses Aufrufs durchsuchen (beide Dateien sammeln alle Aufrufe eines Laufs)
+OUT_START=$(stat -c %s "$OUT"); ERR_START=$(stat -c %s "$ERR")
+
+# Eigene Prozessgruppe (setsid), damit beim Beenden auch hängende Kindprozesse (Sub-Agent-Shells) mitgehen
+setsid claude -p "$PROMPT" \
+  --append-system-prompt-file "$FACTORY_PLAYBOOK" \
+  --add-dir "/factory/workflows" \
+  --model "$MODEL" \
+  --dangerously-skip-permissions \
+  --output-format stream-json --verbose \
+  >> "$OUT" 2>> "$ERR" < /dev/null &
+PID=$!
+
+# Gibt die Stopp-Meldung dieses Aufrufs aus (leer, wenn keine). Zeilen, die der Agent selbst liest oder schreibt
+# (stream-json-Ereignisse vom Typ user/assistant, z. B. ein Issue-Text mit derselben Meldung), zählen nicht.
+stop_message() {
+  local line
+  { tail -c +$((OUT_START + 1)) "$OUT"; tail -c +$((ERR_START + 1)) "$ERR"; } 2>/dev/null \
+    | grep -a 'Background tasks still running.*stopping them' \
+    | while IFS= read -r line; do
+        if jq -e 'type == "object" and (.type == "user" or .type == "assistant")' <<<"$line" >/dev/null 2>&1; then continue; fi
+        # JSON-Escapes entfernen und nur die Meldung selbst behalten
+        printf '%s\n' "$line" | sed 's/\\"/"/g' | grep -ao 'Background tasks still running.*stopping them[^"]*' | head -n 1
+        break
+      done
+}
+
+record_stop() { # <meldung> <killed>
+  local name ticket cause
+  name=$(printf '%s' "$1" | sed -n 's/.*subagents\{0,1\} "\([^"]*\)".*/\1/p')
+  ticket=$(printf '%s' "$name" | grep -oE '#[0-9]+' | head -n 1 | tr -d '#')
+  # Woran hing der Sub-Agent? Offene Aufrufe aus der stream-json-Ausgabe dieses Aufrufs (factory-stuck-call.mjs),
+  # als cause = {calls: [{tool, command, background}], text} – gekürzt und geschwärzt, z. B. für einen Info-Kommentar.
+  cause=$(tail -c +$((OUT_START + 1)) "$OUT" 2>/dev/null | node "$(dirname "$0")/factory-stuck-call.mjs" - "$name" 2>/dev/null)
+  jq -e 'type == "object"' <<<"$cause" >/dev/null 2>&1 || cause=null
+  jq -n --arg m "$1" --arg n "$name" --arg t "$ticket" --argjson k "$2" --argjson g "$GRACE" --arg s "${FACTORY_STEP:-}" \
+    --argjson c "$cause" \
+    '{subagent: (if $n == "" then null else $n end), ticket: (if $t == "" then null else ($t | tonumber) end),
+      message: $m, killed: $k, grace_seconds: $g, step: (if $s == "" then null else $s end), cause: $c, at: (now | todate)}' > "$STOP_FILE"
+}
+
+MSG=""; SEEN_AT=0; KILLED=false
+while kill -0 "$PID" 2>/dev/null; do
+  if [ -z "$MSG" ]; then
+    MSG=$(stop_message)
+    if [ -n "$MSG" ]; then SEEN_AT=$(date +%s); record_stop "$MSG" false; echo "[factory] Stopp-Meldung erkannt, warte bis zu ${GRACE}s auf das Ende des Aufrufs" >&2; fi
+  elif [ $(( $(date +%s) - SEEN_AT )) -ge "$GRACE" ]; then
+    echo "[factory] Claude Code hängt ${GRACE}s nach der Stopp-Meldung, Aufruf wird beendet" >> "$ERR"
+    kill -TERM -- "-$PID" 2>/dev/null || kill -TERM "$PID" 2>/dev/null
+    for _ in $(seq 20); do kill -0 "$PID" 2>/dev/null || break; sleep 0.5; done
+    kill -KILL -- "-$PID" 2>/dev/null || kill -KILL "$PID" 2>/dev/null
+    KILLED=true
+    break
+  fi
+  sleep "$POLL"
+done
+wait "$PID"; CODE=$?
+
+# Meldung kurz vor dem Ende ausgegeben und danach selbst beendet: auch festhalten
+[ -z "$MSG" ] && MSG=$(stop_message) && [ -n "$MSG" ] && record_stop "$MSG" false
+if [ "$KILLED" = true ]; then record_stop "$MSG" true; exit $STOP_EXIT; fi
+if [ -n "$MSG" ]; then
+  # Claude Code hat sich nach der Stopp-Meldung selbst beendet: Exit-Code festhalten; ein Fehler zählt als Stopp
+  jq --argjson c "$CODE" '.exit = $c' "$STOP_FILE" > "$STOP_FILE.tmp" && mv "$STOP_FILE.tmp" "$STOP_FILE"
+  if [ "$CODE" -ne 0 ]; then echo "[factory] Claude Code hat sich nach der Stopp-Meldung mit Exit-Code $CODE beendet" >> "$ERR"; exit $STOP_EXIT; fi
+fi
+exit $CODE

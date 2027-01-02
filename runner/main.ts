@@ -15,6 +15,9 @@ import {
   boardUrl, createJobSource, createOwnerType, createPrSource, createRunnerSource, fetchOrgRunner, RUNNER_FETCH_TIMEOUT_MS, fetchOpenPrs, inspectFactoryContainers, PR_FETCH_TIMEOUT_MS, METRICS_TAIL_BYTES, readBuildInfo, readDevLinks, readTail, recentRuns, renderStatusPage, type SelfHostedRunnerConfig, startStatusServer, STATUS_DOCKER_TIMEOUT_MS, statusPort,
 } from "./status.ts";
 import { createSidecar, retireTailscaleNode, SIDECAR_NAME, startTailscaleNode, type TailscaleNode } from "./sidecar.ts";
+// Auswertung der stream-json-Ausgabe nach einem Sub-Agent-Stopp; liegt im Job-Image, weil auch factory-claude sie nutzt
+// und dieselbe Schwärzung von Zugangsdaten
+import { redact as redactCredentials, stuckCalls, stuckCauseText } from "../image/bin/factory-stuck-call.mjs";
 
 export type Config = {
   repos: string[];
@@ -190,10 +193,7 @@ const readJobJson = (path: string, maxBytes = 200_000): any => {
 
 /** Entfernt Zugangsdaten aus Texten, bevor sie öffentlich in GitHub landen. */
 export function redact(text: string): string {
-  return text
-    .replace(/sk-ant-[A-Za-z0-9_-]+/g, "[Zugangsdaten entfernt]")
-    .replace(/\b(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g, "[Zugangsdaten entfernt]")
-    .replace(/(CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY|GH_TOKEN|GITHUB_TOKEN)=\S+/g, "$1=[entfernt]");
+  return redactCredentials(text);
 }
 
 // ---------- Dauerhafter Zustand pro Issue (nur für den Runner) ----------
@@ -448,7 +448,9 @@ async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mod
   const dir = jobDir(cfg, repo, issue.number);
   mkdirSync(dir, { recursive: true });
   chownSync(dir, CONTAINER_UID, CONTAINER_UID);
-  for (const f of ["status.json", "verify.json", "verify.md"]) rmSync(join(dir, f), { force: true });
+  for (const f of ["status.json", "verify.json", "verify.md", "subagent-stop.json", "subagent-stops.jsonl", "subagent-stop-check", "subagent-stop-check.log"]) {
+    rmSync(join(dir, f), { force: true, recursive: true });
+  }
   writeJobFile(join(dir, "prompt.md"), buildPrompt(cfg, repo, issue, phase, mode, prUrl, extra));
 
   if (phase === "check" && !issue.comments.some((c) => isFactoryComment(c) && c.body.includes(`${MARK}claimed`))) {
@@ -500,6 +502,65 @@ async function checkBuild(repo: string, issue: number, dir: string, prUrl?: stri
   return null;
 }
 
+/** Exit-Code von factory-claude/factory-implement-spec: Claude-Aufruf nach Sub-Agent-Stopp ohne Erfolg beendet */
+export const STOP_EXIT = 75;
+
+/** Von factory-claude festgehaltener Stopp eines Hintergrund-Sub-Agents (`subagent-stop.json` im Job-Ordner). */
+export type SubagentStop = {
+  subagent?: string | null; ticket?: number | null; message?: string; killed?: boolean; grace_seconds?: number; step?: string | null;
+  /** Claude Code hat sich nach der Meldung selbst beendet (killed: false): dessen Exit-Code */
+  exit?: number;
+  /** Von factory-claude zum Zeitpunkt des Stopps ermittelt (factory-stuck-call.mjs) */
+  cause?: { calls?: { tool?: unknown; command?: unknown; background?: unknown }[]; text?: string } | null;
+  /** Von factory-subagent-stop: Ergebnis der Übernahme (red = Checks rot, failed = Namen der roten Checks) */
+  salvage?: { result?: string; failed?: unknown[] } | null;
+  /** Von factory-implement-spec: der einmalige Neuversuch eines Tickets ist gescheitert (#85) */
+  retried?: boolean;
+  /** Das neu versuchte Ticket (fehlt in älteren Akten, dann `ticket`) */
+  retried_ticket?: number | null;
+  /** Neuversuch ohne Stopp gescheitert: dessen Exit-Code; die Akte ist dann der rote Stopp davor */
+  retry_exit?: number;
+};
+
+/** Grund für den Fehlerkommentar, wenn ein Claude-Aufruf nach der Stopp-Meldung ohne Erfolg endete: vom Job beendet
+ *  (hing weiter, killed: true) oder von Claude Code selbst (killed: false, z. B. mit Fehler). */
+export function subagentStopProblem(stop: SubagentStop): string {
+  const who = stop.subagent ? `Der Sub-Agent „${stop.subagent}“${stop.ticket ? ` (Ticket #${stop.ticket})` : ""}` : "Ein Sub-Agent";
+  const grace = stop.grace_seconds ? ` ${stop.grace_seconds} Sekunden` : "";
+  const exit = typeof stop.exit === "number" && stop.exit !== 0 ? ` (Exit-Code ${stop.exit})` : "";
+  const after = stop.killed === true
+    ? `Danach hat sich der Claude-Aufruf nicht beendet, der Job hat ihn nach${grace} Wartezeit abgebrochen.`
+    : `Danach hat sich der Claude-Aufruf selbst beendet${exit}, ohne dass der Schritt fertig war.`;
+  const text = `${who} lief nach dem letzten Turn im Hintergrund weiter und wurde von Claude Code nach 10 Minuten gestoppt. ${after}`;
+  if (!stop.retried) return text;
+  // Gescheiterter einmaliger Neuversuch eines Tickets mit roten Checks (factory-implement-spec, #85)
+  const failed = Array.isArray(stop.salvage?.failed) ? stop.salvage.failed.map((n) => "`" + String(n).replace(/`/g, "'") + "`").join(", ") : "";
+  const retriedTicket = stop.retried_ticket ?? stop.ticket;
+  const ticket = retriedTicket ? `Ticket #${retriedTicket}` : "Das Ticket";
+  const why = `${ticket} wurde einmal neu versucht, weil die Checks aus \`.factory/setup.json\` auf seinem Stand nicht grün waren`;
+  const end = ` Einen weiteren Versuch gibt es in diesem Lauf nicht.`;
+  // Neuversuch ohne Stopp gescheitert: die Akte ist der rote Stopp von vorher
+  if (typeof stop.retry_exit === "number") {
+    return `${text} ${why}${failed ? ` (${failed})` : ""}; der Neuversuch endete ohne gültiges Ergebnis (Exit-Code ${stop.retry_exit}).${end}`;
+  }
+  // Im Neuversuch ein anderer Sub-Agent gestoppt (z. B. ohne Ticketnummer im Namen)
+  if (stop.ticket !== retriedTicket) return `${text} ${why}; dieser Stopp geschah im Neuversuch.${end}`;
+  return `${text} ${why}; auch der Neuversuch wurde so gestoppt` +
+    (stop.salvage?.result === "red" ? `, und die Checks blieben rot${failed ? ` (${failed})` : ""}.` : ".") + end;
+}
+
+/** Woran der gestoppte Sub-Agent hing (#86): offene Aufrufe aus der stream-json-Ausgabe des Jobs (`stream`, claude.jsonl).
+ *  Findet der Runner dort nichts (z. B. Anfang der Datei abgeschnitten), nimmt er die von factory-claude festgehaltenen
+ *  Aufrufe. Ergebnis ist ein Satz für den Fehlerkommentar, noch ungeschwärzt. */
+export function subagentStopCause(stop: SubagentStop, stream: string): string {
+  let calls = stuckCalls(stream, stop.subagent);
+  if (!calls.length && Array.isArray(stop.cause?.calls)) {
+    calls = stop.cause.calls.filter((c) => c && typeof c.command === "string")
+      .map((c) => ({ tool: String(c.tool ?? "?"), command: String(c.command), background: c.background === true }));
+  }
+  return stuckCauseText(stop.subagent, calls);
+}
+
 /** Wertet einen beendeten Container aus und räumt ihn weg. `reason` = Grund, warum der Runner ihn beendet hat. */
 async function finish(cfg: Config, c: Container, reason?: string) {
   const dir = jobDir(cfg, c.repo, c.issue);
@@ -513,7 +574,12 @@ async function finish(cfg: Config, c: Container, reason?: string) {
     build: ["accepting", "question", "failed"],
     accept: ["review", "working", "question", "failed"], // working = Rückgabe an die Entwicklung
   };
-  let problem = reason ?? null;
+  // Claude-Aufruf nach Sub-Agent-Stopp ohne Erfolg beendet (factory-claude bzw. factory-implement-spec, Exit-Code 75):
+  // vom Job beendet, weil er hing (killed: true), oder von Claude Code selbst
+  const stop: SubagentStop | null = readJobJson(join(dir, "subagent-stop.json"), 20_000);
+  const stopped = !reason && c.exitCode !== 0 && !!stop && (stop.killed === true || c.exitCode === STOP_EXIT || typeof stop.retry_exit === "number");
+  let problem = reason ?? (stopped ? redact(subagentStopProblem(stop)) : null);
+  const cause = stopped ? redact(subagentStopCause(stop, tail)).replace(/\n/g, " ") : null;
   if (!problem && !(status.status && endStates[c.phase].includes(status.status))) problem = "Der Lauf hat kein Ergebnis gemeldet.";
   if (!problem && (c.exitCode !== 0 || result.is_error)) problem = `Claude Code wurde mit einem Fehler beendet (Exit-Code ${c.exitCode}).`;
   if (!problem && c.phase === "build" && status.status === "accepting") problem = await checkBuild(c.repo, c.issue, dir, status.pr);
@@ -548,7 +614,7 @@ async function finish(cfg: Config, c: Container, reason?: string) {
   if (ended) {
     setState(cfg, c.repo, c.issue, {});
   } else {
-    let detail = typeof result.result === "string" ? result.result.slice(-1500) : "";
+    let detail = stopped ? String(stop.message ?? "").slice(-1500) : typeof result.result === "string" ? result.result.slice(-1500) : "";
     if (!detail) detail = errTail.slice(-800);
     detail = redact(detail).replace(/```/g, "'''").trim();
     const issue = JSON.parse(await gh(["issue", "view", String(c.issue), "-R", c.repo, "--json", "number,title,body,url,labels,comments"]));
@@ -556,6 +622,7 @@ async function finish(cfg: Config, c: Container, reason?: string) {
     await syncBoard(cfg, issue.url, "failed");
     await comment(c.repo, c.issue, `failed:${c.phase}`,
       `### ⚠️ Der Lauf wurde ohne gültiges Ergebnis beendet\n\n**Grund:** ${problem}\n\n` +
+      (cause ? `**Woran er hing:** ${cause}\n\n` : "") +
       (detail ? "Letzte Ausgabe:\n```\n" + detail + "\n```\n\n" : "") +
       `_Schreib einen Kommentar mit einem Hinweis, dann versucht die Factory es erneut._`);
   }

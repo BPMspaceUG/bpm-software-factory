@@ -4,6 +4,9 @@
 # Der Runner akzeptiert einen Bau nur, wenn verify.json grün ist und zum gepushten Commit passt.
 #
 #   factory-verify            (im Repo-Ordner aufrufen, ohne uncommittete Änderungen)
+#   factory-verify --out <ordner> [repo-ordner]
+#                             Zwischenprüfung (z. B. factory-subagent-stop): Ergebnis nach <ordner>/verify.json und
+#                             verify.md statt nach /work, damit das Ergebnis für die Abnahme unberührt bleibt.
 #
 # Exit: 0 grün, 1 rot, 2 Aufruf-/Vorgabefehler, 3 rot nur durch Timeouts unter hoher Host-Last
 # ("loadTimeout": true in verify.json; zählt nicht als Fix-Runde, siehe factory-verify-load),
@@ -12,6 +15,8 @@
 set -uo pipefail
 
 WORKDIR="${FACTORY_WORK:-/work}"
+OUTDIR="$WORKDIR"
+if [ "${1:-}" = "--out" ]; then OUTDIR="${2:?Ordner fehlt}"; shift 2; mkdir -p "$OUTDIR"; fi
 cd "${1:-$WORKDIR/repo}"
 if [ -n "$(git status --porcelain)" ]; then
   echo "Es gibt uncommittete Änderungen. Erst committen und pushen, dann prüfen." >&2
@@ -77,14 +82,14 @@ while :; do
 done
 
 jq -n --arg sha "$SHA" --argjson r "$RESULTS" --argjson ok $([ $FAILED -eq 0 ] && echo true || echo false) \
-  '{sha:$sha, ok:$ok, results:$r, at:(now|todate)}' > "$WORKDIR/verify.json"
-printf "**Checks auf Commit \`%s\`**\n\n$MD" "${SHA:0:7}" > "$WORKDIR/verify.md"
+  '{sha:$sha, ok:$ok, results:$r, at:(now|todate)}' > "$OUTDIR/verify.json"
+printf "**Checks auf Commit \`%s\`**\n\n$MD" "${SHA:0:7}" > "$OUTDIR/verify.md"
 if [ $LOAD_TIMEOUT -eq 1 ]; then
   CORES=$("$LOADHELP" cores)
   jq --argjson l "$PEAK" --argjson c "$CORES" --argjson n "$TRY" '. + {loadTimeout:true, load:$l, cores:$c, loadRetries:$n}' \
-    "$WORKDIR/verify.json" > "$WORKDIR/verify.json.tmp" && mv "$WORKDIR/verify.json.tmp" "$WORKDIR/verify.json"
+    "$OUTDIR/verify.json" > "$OUTDIR/verify.json.tmp" && mv "$OUTDIR/verify.json.tmp" "$OUTDIR/verify.json"
   printf "\n**Last-Timeout:** Alle Fehler sind Test-Timeouts bei Load %s auf %s Kernen (nach %s Wiederholungen). Das ist kein Fehler im Code und zählt nicht als Fix-Runde.\n" \
-    "$PEAK" "$CORES" "$TRY" >> "$WORKDIR/verify.md"
+    "$PEAK" "$CORES" "$TRY" >> "$OUTDIR/verify.md"
   echo; echo "Rot nur durch Timeouts unter hoher Last (Load $PEAK auf $CORES Kernen). Kein Code ändern, factory-verify später erneut ausführen."
   exit $VERIFY_LOAD_TIMEOUT_EXIT
 fi

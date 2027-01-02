@@ -9,7 +9,7 @@ The **Software Factory**: a service on a Linux server that turns GitHub issues l
 ## Components
 
 - **Runner** (`runner/main.ts`): polls issues, starts one job container per phase, sets labels and the board column. Writes no code itself. `runner/status.ts` and `runner/sidecar.ts` serve the status page.
-- **Labels / status**: one `factory:<status>` label per issue (`new`, `checking`, `question`, `rejected`, `approved`, `working`, `accepting`, `review`, `done`, `failed`), mirrored on the project board. Defined in `STATUS` in `runner/main.ts`.
+- **Labels / status**: one `factory:<status>` label per issue (`new`, `checking`, `question`, `rejected`, `approved`, `working`, `accepting`, `review`, `done`, `failed`), mirrored on the project board. Defined in `STATUS` in `runner/main.ts`. `factory:review` (board column "Review") is the finish line for agents: the PR is done and waits for Robert to merge it. That wait can last hours or days with no comments; it is normal, not a stuck state, and not something an agent or watchdog should try to resolve.
 - **Job image** (`image/`): `Dockerfile`, `entrypoint.sh` and the in-container tools `image/bin/factory-report`, `factory-verify`, `factory-screenshot`, plus `factory-claude` (wraps every Claude Code call of a job; ends a call hanging after the background sub-agent stop and records it in `/work/subagent-stop.json`), `factory-implement-spec` (the Pocock implement-spec step) and `factory-subagent-stop` (commits a stopped ticket sub-agent's state if the checks are green, so the step continues with a fresh call) and `factory-stuck-call.mjs` (names the unfinished tool calls of a stopped sub-agent from the stream-json output; also imported by the runner).
 - **PR flow**: the build phase works on branch `factory/<issue>`, runs `factory-verify` and opens a PR with `Closes #<issue>` (the Pocock workflow opens it as a draft and marks it ready after `factory-verify`).
 - **Review stack**: Prüfung (check spec, write hidden test scenarios) → Bau (build) → Abnahme (independent acceptance agent tests the PR) → human review.
@@ -33,7 +33,7 @@ Server install is `./setup.sh`; the runner runs as the systemd unit in `deploy/s
 
 ## Constraints
 
-- **Robert (repo owner) merges into the default branch. Agents never merge there**: no `gh pr merge`, no auto-merge, no push to `main`. Merging ticket branches into a `factory/<issue>` integration branch is fine.
+- **Robert (repo owner) merges into the default branch. Agents never merge there**: no `gh pr merge`, no auto-merge, no push to `main`. The one exception is the spec-authoring step of `/write-spec`: it commits and pushes only the spec file `features/<ID>-name/spec.md` directly to `main`, before `/to-factory <ID>` hands it to the pipeline. Factory build output (ticket branches, PRs) never goes to `main` directly. Merging ticket branches into a `factory/<issue>` integration branch is fine.
 
 ## Docs
 

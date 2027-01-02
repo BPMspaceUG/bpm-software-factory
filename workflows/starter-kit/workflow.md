@@ -37,7 +37,8 @@ features/
   - Ergebnis: Pull Request → **Abnahme**
 - **Abnahme** (eigener Lauf, neuer Agent, entwickelt nichts)
   - Kennt nur Spec, Testszenarien und den PR-Branch. Startet die App und testet jedes Szenario im Browser.
-  - Bestanden → **Review**. Nicht bestanden → Befunde zurück in die Entwicklung (max. 2 Runden, danach Review mit „Bitte genau prüfen")
+  - Jedes Szenario ✅ / ❌ / ⚠️ nicht verifiziert (gegen einen selbst gebauten Ersatz, einen simulierten oder fehlenden Dienst geprüft; zählt als nicht bestanden, siehe Playbook)
+  - Alle ✅ → **Review**. Nicht bestanden (❌ oder ⚠️ nicht verifiziert) → Befunde zurück in die Entwicklung (max. 2 Runden, danach Review mit „Bitte genau prüfen")
 
 ## Status auf dem Board
 

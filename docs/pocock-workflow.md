@@ -109,6 +109,8 @@ Im Projekt in Claude Code:
 1. `/grill-with-docs` und beschreib, was du entwickeln willst, mit dem Warum. Beantworte die Fragen, bis ihr euch einig seid. Dabei entstehen `GLOSSARY.md` und bei harten Entscheidungen ADRs unter `docs/adr/`. Commit und push.
 2. `/to-spec` in derselben Session (nicht vorher `/clear`, die Spec entsteht aus dem Gespräch). Die Spec landet als GitHub Issue mit dem Label `factory`.
 
+   Sag beim Aufruf dazu, dass der Issue-Text für jede Seite mit sichtbarer Änderung eine Zeile `Robert sees: …` enthalten soll, ohne sichtbare Änderung `Robert sees: nothing`. Von sich aus schreibt `/to-spec` sie nicht. Sie steht unformatiert am Zeilenanfang; die Form definiert `SEE-CHECK.md` im Skill `c-bpm-sk-next-step`.
+
 Ab da arbeitet die Factory. Den Stand siehst du auf dem Board und im Issue. Am Ende bekommst du einen Pull Request mit Vorschau und Abnahmebericht. Prüfen, mergen, dann `/retro`.
 
 Bugs gehen auch ohne Spec: Issue mit Label `factory`, beschreiben, was falsch ist und was du stattdessen erwartest.

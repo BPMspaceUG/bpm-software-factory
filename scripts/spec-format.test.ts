@@ -1,4 +1,4 @@
-// Tests für das Spec-Format: Die „Robert sees"-Zeile steht in der Spec-Vorlage und im Issue-Text (#98).
+// Tests für das Spec-Format: Die „Robert sees"-Zeile steht in der Spec-Vorlage und im Issue-Text (#98), die Beschreibung des Pocock-Workflows nennt sie (#99).
 // Ausführen: node --test scripts/spec-format.test.ts
 
 import { test } from "node:test";
@@ -31,4 +31,19 @@ test("Issue-Text von /to-factory enthält die Zeile unformatiert am Zeilenanfang
   assert.ok(block, "Codeblock mit dem Issue-Text nicht gefunden");
   const body = block[2].split("\n").map((line) => line.replace(block[1], "")).join("\n");
   assert.match(body, /^Robert sees: /m);
+});
+
+// Der Pocock-Workflow nennt die Zeile im Fließtext, deshalb hier als Inline-Code statt am Zeilenanfang (#99).
+const POCOCK_WORKFLOW = "workflows/pocock/workflow.md";
+
+test("Pocock-Workflow nennt die Zeile pro Seite", () => {
+  assert.match(read(POCOCK_WORKFLOW), /`Robert sees: …` pro Seite/);
+});
+
+test("Pocock-Workflow nennt die Form „nothing“", () => {
+  assert.match(read(POCOCK_WORKFLOW), /`Robert sees: nothing`/);
+});
+
+test("Pocock-Workflow verweist auf die Definition der Form", () => {
+  assert.match(read(POCOCK_WORKFLOW), /SEE-CHECK\.md.*c-bpm-sk-next-step/);
 });

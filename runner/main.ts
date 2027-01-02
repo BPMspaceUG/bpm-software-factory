@@ -548,10 +548,15 @@ export function buildGatePlan(repo: string, issue: number, sha: string, has: (fi
 /** Ergebnis des Gate-Builds. timedOut: vom Runner nach dem Zeitlimit abgebrochen.
  *  refused: nicht gebaut, weil die Compose-Datei unzulässig ist (Grund, siehe composeGateViolation). */
 export type GateResult = { exitCode: number; timedOut: boolean; output: string; refused?: string };
-/** Was nach dem Gate passiert. Rein und ohne Docker testbar; die Begrenzung über maxReworks (#94) setzt hier an. */
+/** Marker des Gate-Kommentars, wenn maxReworks aufgebraucht ist (#94): Neuversuch nach Hinweis startet wieder einen Bau. */
+export const GATE_FAILED_MARKER = "failed:build";
+/** Was nach dem Gate passiert. Rein und ohne Docker testbar. */
 export type GateDecision =
   | { next: "continue" }
-  | { next: "rework"; status: "working"; marker: typeof GATE_MARKER; comment: string };
+  | { next: "rework"; status: "working"; marker: typeof GATE_MARKER; comment: string }
+  | { next: "failed"; status: "failed"; marker: typeof GATE_FAILED_MARKER; comment: string };
+/** reworks = Rückgaben seit der letzten Freigabe bzw. dem letzten Review (Gate und Abnahme zusammen, reworksSinceApproval). */
+export type GateOpts = { sha: string; timeoutMinutes: number; reworks: number; maxReworks: number };
 
 /** Letzte Zeilen des Build-Logs für den öffentlichen Kommentar: geschwärzt, gekürzt, ohne Codeblock-Zäune. */
 export function gateLogTail(output: string, maxLines = 60, maxChars = 3000): string {
@@ -559,8 +564,9 @@ export function gateLogTail(output: string, maxLines = 60, maxChars = 3000): str
   return redact(tail).replace(/```/g, "'''").trim();
 }
 
-/** Entscheidung nach dem Gate: erfolgreich oder übersprungen → weiter; fehlgeschlagen oder Zeitlimit → Rückgabe in den Bau. */
-export function buildGateDecision(plan: GatePlan | null, result: GateResult | null, opts: { sha: string; timeoutMinutes: number }): GateDecision {
+/** Entscheidung nach dem Gate: erfolgreich oder übersprungen → weiter; fehlgeschlagen oder Zeitlimit → Rückgabe in den Bau,
+ *  bei aufgebrauchtem maxReworks → failed (#94). Nie review mit einem Image, das nicht baut. */
+export function buildGateDecision(plan: GatePlan | null, result: GateResult | null, opts: GateOpts): GateDecision {
   if (!plan || !result || (result.exitCode === 0 && !result.timedOut)) return { next: "continue" };
   const cmd = plan.kind === "compose" ? `docker compose -f ${plan.file} build` : `docker build -f ${plan.file} .`;
   const at = `auf dem Commit \`${opts.sha.slice(0, 7)}\` des Pull Requests`;
@@ -570,10 +576,21 @@ export function buildGateDecision(plan: GatePlan | null, result: GateResult | nu
     ? `\`${cmd}\` hat ${at} das Zeitlimit von ${opts.timeoutMinutes} Minuten überschritten und wurde abgebrochen. Das zählt als fehlgeschlagener Build.`
     : `\`${cmd}\` ist ${at} fehlgeschlagen (Exit-Code ${result.exitCode}).`;
   const tail = gateLogTail(result.output);
+  const log = tail ? "Ende des Build-Logs:\n```\n" + tail + "\n```\n\n" : "";
+  if (opts.reworks >= opts.maxReworks) {
+    return {
+      next: "failed", status: "failed", marker: GATE_FAILED_MARKER,
+      comment: `### 🧱 Build-Gate: Docker-Image baut nicht, Rückgaben aufgebraucht\n\n**Grund:** ${reason}\n\n` + log +
+        `Seit der letzten Freigabe gab es bereits ${opts.reworks} Rückgaben aus Build-Gate und Abnahme (Limit \`maxReworks\`: ${opts.maxReworks}). ` +
+        `Die Factory gibt deshalb nicht noch einmal in den Bau zurück, und ohne baubares Image geht der Pull Request nicht ins Review.\n\n` +
+        `_Schreib einen Kommentar mit einem Hinweis (z. B. was am Build zu ändern ist), dann versucht die Factory es erneut: ` +
+        `neuer Bau auf demselben Branch, danach wieder das Build-Gate._`,
+    };
+  }
   return {
     next: "rework", status: "working", marker: GATE_MARKER,
     comment: `### 🧱 Build-Gate: Docker-Image baut nicht\n\n**Grund:** ${reason}\n\n` +
-      (tail ? "Ende des Build-Logs:\n```\n" + tail + "\n```\n\n" : "") +
+      log +
       `Das Issue geht zurück in den Bau. Sorge dafür, dass \`${cmd}\` auf dem Stand des Pull Requests durchläuft ` +
       `(z. B. \`.dockerignore\`, \`COPY\`-Pfade, Abhängigkeiten), dann \`factory-verify\` und erneut pushen. ` +
       `In die Abnahme geht der Pull Request erst, wenn das Image baut.`,
@@ -636,18 +653,18 @@ async function gateExec(cmd: string[], cwd: string, timeoutMs: number): Promise<
 
 /** Baut die Images des Repos auf dem Commit `sha` (frischer Klon des Branches factory/<issue>) und räumt danach auf.
  *  Wirft nur, wenn das Gate selbst nicht laufen konnte (z. B. Klon fehlgeschlagen). */
-async function runBuildGate(cfg: Config, repo: string, issue: number, sha: string): Promise<GateDecision> {
+async function runBuildGate(cfg: Config, repo: string, issue: number, sha: string, reworks: number): Promise<GateDecision> {
   const dir = join(cfg.dataDir, "gate", `${repo.replace("/", "__")}__${issue}`);
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(dirname(dir), { recursive: true });
-  const timeoutMinutes = cfg.buildGateTimeoutMinutes ?? GATE_TIMEOUT_MINUTES;
+  const opts: GateOpts = { sha, timeoutMinutes: cfg.buildGateTimeoutMinutes ?? GATE_TIMEOUT_MINUTES, reworks, maxReworks: cfg.maxReworks };
   let plan: GatePlan | null = null;
   try {
     await run(["gh", "repo", "clone", repo, dir, "--", "--quiet", "--depth", "50", "--single-branch", "--branch", `factory/${issue}`], { timeoutMs: 10 * 60_000 });
     await run(["git", "-C", dir, "checkout", "--quiet", "--detach", sha]);
     // Nur normale Dateien, keine Symlinks auf Dateien des Servers
     plan = buildGatePlan(repo, issue, sha, (f) => { try { return lstatSync(join(dir, f)).isFile(); } catch { return false; } });
-    if (!plan) { log("gate:skipped", { repo, issue, sha }); return buildGateDecision(null, null, { sha, timeoutMinutes }); }
+    if (!plan) { log("gate:skipped", { repo, issue, sha }); return buildGateDecision(null, null, opts); }
     log("gate:building", { repo, issue, sha, kind: plan.kind, project: plan.project });
     let result: GateResult | null = null;
     if (plan.kind === "compose") {
@@ -660,9 +677,9 @@ async function runBuildGate(cfg: Config, repo: string, issue: number, sha: strin
         if (violation) result = { exitCode: 1, timedOut: false, output: "", refused: violation };
       }
     }
-    result ??= await gateExec(plan.build, dir, timeoutMinutes * 60_000);
+    result ??= await gateExec(plan.build, dir, opts.timeoutMinutes * 60_000);
     log("gate:finished", { repo, issue, sha, kind: plan.kind, exitCode: result.exitCode, timedOut: result.timedOut, refused: result.refused ?? null });
-    return buildGateDecision(plan, result, { sha, timeoutMinutes });
+    return buildGateDecision(plan, result, opts);
   } finally {
     for (const cmd of plan?.cleanup ?? []) await gateExec(cmd, dir, 5 * 60_000).catch(() => {});
     rmSync(dir, { recursive: true, force: true });
@@ -754,11 +771,15 @@ async function finish(cfg: Config, c: Container, reason?: string) {
   let gate: GateDecision = { next: "continue" };
   if (!problem && c.phase === "build" && status.status === "accepting") {
     const sha = String(readJobJson(join(dir, "verify.json"))?.sha ?? "");
-    try { gate = await runBuildGate(cfg, c.repo, c.issue, sha); }
+    try {
+      // Rückgaben aus Gate und Abnahme seit der letzten Freigabe zählen gemeinsam gegen maxReworks (#94)
+      const issue: Issue = JSON.parse(await gh(["issue", "view", String(c.issue), "-R", c.repo, "--json", "number,title,body,url,labels,comments"]));
+      gate = await runBuildGate(cfg, c.repo, c.issue, sha, reworksSinceApproval(issue));
+    }
     catch (e) { problem = redact(`Das Build-Gate konnte nicht laufen: ${String(e).slice(0, 500)}`); }
   }
   const ended = !problem;
-  const metricStatus = !ended ? "failed" : gate.next === "rework" ? gate.status
+  const metricStatus = !ended ? "failed" : gate.next !== "continue" ? gate.status
     : status.status === "review" && status.unresolved ? "unresolved" : status.status;
 
   log("job:finished", {
@@ -788,7 +809,7 @@ async function finish(cfg: Config, c: Container, reason?: string) {
 
   if (ended) {
     setState(cfg, c.repo, c.issue, {});
-    if (gate.next === "rework") {
+    if (gate.next !== "continue") { // Rückgabe in den Bau oder, bei aufgebrauchtem maxReworks, failed
       const issue = JSON.parse(await gh(["issue", "view", String(c.issue), "-R", c.repo, "--json", "number,title,body,url,labels,comments"]));
       await setStage(c.repo, issue, gate.status);
       await syncBoard(cfg, issue.url, gate.status);

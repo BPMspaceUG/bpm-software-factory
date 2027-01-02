@@ -893,7 +893,7 @@ test("Build-Gate: ohne Compose-Datei und ohne Dockerfile wird das Gate überspru
 });
 
 const composePlan = () => buildGatePlan("o/r", 117, SHA, files("docker-compose.FACTORY.yml"))!;
-const gateOpts = { sha: SHA, timeoutMinutes: 20 };
+const gateOpts = { sha: SHA, timeoutMinutes: 20, reworks: 0, maxReworks: 2 };
 
 test("Build-Gate: erfolgreicher Build oder übersprungenes Gate → weiter wie bisher (Abnahme)", () => {
   assert.deepEqual(buildGateDecision(composePlan(), { exitCode: 0, timedOut: false, output: "ok" }, gateOpts), { next: "continue" });
@@ -1033,4 +1033,53 @@ test("loadConfig: Build-Gate-Zeitlimit wird übernommen, ungültige Werte fallen
   assert.equal(load(30), 30);
   assert.equal(load("15"), 15);
   for (const bad of [0, -5, "lang", null]) assert.equal(load(bad), undefined, `Wert ${JSON.stringify(bad)}`);
+});
+
+// ---------- Build-Gate: Begrenzung über maxReworks (#94) ----------
+
+const failedBuild = { exitCode: 1, timedOut: false, output: "ERROR: failed to solve: process \"/bin/sh -c npm ci\" did not complete successfully" };
+
+test("Build-Gate: unter dem Limit geht ein fehlgeschlagener Build zurück in den Bau", () => {
+  const d = buildGateDecision(composePlan(), failedBuild, { ...gateOpts, reworks: 1, maxReworks: 2 });
+  assert.equal(d.next, "rework");
+});
+
+test("Build-Gate: am Limit wird das Issue failed statt noch einmal zurückgegeben, mit Grund, Log-Ende und Weg zum Neuversuch", () => {
+  const d = buildGateDecision(composePlan(), failedBuild, { ...gateOpts, reworks: 2, maxReworks: 2 });
+  assert.equal(d.next, "failed");
+  if (d.next !== "failed") return;
+  assert.equal(d.status, "failed");
+  assert.equal(d.marker, "failed:build"); // Neuversuch nach Hinweis startet wieder einen Bau
+  assert.match(d.comment, /Build-Gate/);
+  assert.match(d.comment, /Exit-Code 1/);
+  assert.ok(d.comment.includes("did not complete successfully"));
+  assert.match(d.comment, /2 Rückgaben/);
+  assert.match(d.comment, /Kommentar mit einem Hinweis/);
+  assert.doesNotMatch(d.comment, /geht zurück in den Bau/);
+});
+
+test("Build-Gate: am Limit bleibt ein erfolgreicher Build ein normaler Übergang in die Abnahme", () => {
+  assert.deepEqual(buildGateDecision(composePlan(), { exitCode: 0, timedOut: false, output: "" }, { ...gateOpts, reworks: 5, maxReworks: 2 }), { next: "continue" });
+});
+
+test("Build-Gate: Rückgaben aus Gate und Abnahme zählen gemeinsam gegen maxReworks", () => {
+  const i = issue([
+    c("alex", "<!-- software-factory:approved:check -->"),
+    c("alex", `<!-- software-factory:${GATE_MARKER} -->`),
+    c("alex", "<!-- software-factory:rework:accept -->"),
+  ]);
+  assert.equal(reworksSinceApproval(i), 2);
+  assert.equal(buildGateDecision(composePlan(), failedBuild, { ...gateOpts, reworks: reworksSinceApproval(i), maxReworks: 2 }).next, "failed");
+  assert.equal(buildGateDecision(composePlan(), failedBuild, { ...gateOpts, reworks: reworksSinceApproval(i), maxReworks: 3 }).next, "rework");
+  // Nach einem Review beginnt die Zählung neu
+  const afterReview = issue([...i.comments, c("alex", "<!-- software-factory:review:accept -->"), c("alex", `<!-- software-factory:${GATE_MARKER} -->`)]);
+  assert.equal(reworksSinceApproval(afterReview), 1);
+});
+
+test("Build-Gate: nach failed am Limit startet der Neuversuch wieder einen Bau (Marker failed:build)", () => {
+  const d = buildGateDecision(composePlan(), failedBuild, { ...gateOpts, reworks: 2, maxReworks: 2 });
+  if (d.next !== "failed") return assert.fail("failed erwartet");
+  const i = issue([c("alex", `<!-- software-factory:${d.marker} -->\n${d.comment}`), c("alex", "Bitte .dockerignore prüfen")]);
+  assert.deepEqual(lastFactoryMarker(i), { status: "failed", phase: "build" });
+  assert.equal(humanCommentsSinceFactory(cfg(), i).length, 1);
 });

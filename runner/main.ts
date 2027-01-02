@@ -977,14 +977,14 @@ async function main() {
     });
     startStatusServer({
       port: statusPort(cfg), log, runner,
-      render: async (lang) => renderStatusPage({
+      render: async (lang, orga) => renderStatusPage({
         ...(await jobs()), board: boardUrl(cfg.project, ownerType?.current(cfg.project?.owner)),
         recent: recentRuns(readTail(join(cfg.dataDir, "metrics.jsonl"), METRICS_TAIL_BYTES), Date.now()),
         prCards: prs.cards(),
         // DEV-Links (SF-7, #30): bei jedem Aufruf neu gelesen, Änderungen gelten ohne Neustart. Fehlt die Datei oder
         // ist sie kaputt, gibt es nur keine Buttons.
         devLinks: readDevLinks(() => readFileSync(DEV_LINKS_FILE, "utf8")),
-      }, { lang, build }),
+      }, { lang, orga, build }),
     });
   }
   CONTAINER_UID = Number((await docker(["run", "--rm", "--entrypoint", "id", cfg.image, "-u"])).trim());

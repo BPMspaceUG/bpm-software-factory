@@ -50,7 +50,7 @@ exit 0
   const run = () => {
     const r = spawnSync("bash", [join(BIN, "factory-implement-spec"), "/implement-spec https://x/79"], {
       cwd: join(work, "repo"), encoding: "utf8", timeout: 60_000,
-      env: { ...process.env, ...GIT_ENV, PATH: `${bin}:${BIN}:${process.env.PATH}`, FACTORY_WORK: work, FACTORY_PLAYBOOK: join(work, "playbook.md"),
+      env: { ...process.env, FACTORY_VERIFY_SLOTS_DIR: "", ...GIT_ENV, PATH: `${bin}:${BIN}:${process.env.PATH}`, FACTORY_WORK: work, FACTORY_PLAYBOOK: join(work, "playbook.md"),
         MODEL: "opus", REPO: "o/r", ISSUE: "79", BRANCH: "factory/79", FACTORY_STEP: "implement-spec",
         FACTORY_BG_STOP_GRACE_SECONDS: "1", FACTORY_BG_STOP_POLL_SECONDS: "0.2" },
     });

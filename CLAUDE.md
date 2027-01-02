@@ -21,7 +21,7 @@ The checks the Factory runs are defined in `.factory/setup.json` (source of trut
 
 ```bash
 # unit tests (Node's built-in runner, runs .ts directly)
-node --test runner/main.test.ts runner/status.test.ts runner/sidecar.test.ts scripts/add-repo.test.ts scripts/fill-tailnet-host.test.ts scripts/check-orphaned-specs.test.ts runner/verify-slots.test.ts image/verify-slots.test.ts image/verify-load-timeout.test.ts image/factory-claude.test.ts image/factory-stuck-call.test.ts image/factory-implement-spec.test.ts
+node --test runner/main.test.ts runner/status.test.ts runner/sidecar.test.ts scripts/add-repo.test.ts scripts/fill-tailnet-host.test.ts scripts/check-orphaned-specs.test.ts scripts/spec-format.test.ts runner/verify-slots.test.ts image/verify-slots.test.ts image/verify-load-timeout.test.ts image/factory-claude.test.ts image/factory-stuck-call.test.ts image/factory-implement-spec.test.ts
 
 # shell syntax
 for f in setup.sh scripts/*.sh image/*.sh image/bin/factory-claude image/bin/factory-implement-spec image/bin/factory-subagent-stop image/bin/factory-report image/bin/factory-screenshot image/bin/factory-verify image/bin/factory-verify-slots image/bin/factory-verify-load; do bash -n "$f" || exit 1; done

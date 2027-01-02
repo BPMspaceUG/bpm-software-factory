@@ -40,6 +40,7 @@ Cover these topics through natural conversation (not as a checklist):
 - Edge cases: concurrent edits, network failure, invalid input, permission boundaries
 - Dependencies on other features
 - Performance or security requirements
+- What Robert will see: which pages change visibly, and what shows it on each? Always ask this one; the answer becomes the `Robert sees:` line(s)
 
 **For edge cases, always be concrete:**
 - "What happens when the user submits an empty form?"
@@ -59,6 +60,8 @@ Fill in while the interview is fresh:
 - [ ] AK-1: Angenommen [Vorbedingung], wenn [Aktion], dann [Ergebnis]
 ```
 The factory tests every single criterion. If a criterion is not directly testable, rewrite it.
+
+**`Robert sees:` line(s)**: one per page with a visible change, or `Robert sees: nothing`. Write them plain at the start of a line; `/to-factory` copies them verbatim into the issue, where the page check reads them. The form is defined in `SEE-CHECK.md` of the skill `c-bpm-sk-next-step`; read it there.
 
 Present the draft spec to the user. Apply feedback, then save.
 
@@ -86,6 +89,7 @@ Status of the new feature: `Planned`. Increase "Nächste freie ID".
 ## Checklist Before Completion
 - [ ] User stories defined
 - [ ] Every acceptance criterion numbered (AK-x), Given/When/Then, testable
+- [ ] `Robert sees:` line for every page with a visible change, or `Robert sees: nothing`; no template placeholder left
 - [ ] Edge cases documented (EC-x)
 - [ ] Out of Scope filled in
 - [ ] Product Decisions logged with rationale

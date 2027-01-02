@@ -16,6 +16,13 @@
 - [ ] AK-1: Angenommen [Vorbedingung], wenn [Aktion], dann [Ergebnis]
 - [ ] AK-2: Angenommen [Vorbedingung], wenn [Aktion], dann [Ergebnis]
 
+## Was Robert sieht
+_Eine Zeile pro Seite mit sichtbarer Änderung, ohne sichtbare Änderung nur die zweite Form. Nicht Zutreffendes löschen. Form: `SEE-CHECK.md` im Skill `c-bpm-sk-next-step`._
+
+Robert sees: /seite | text "…"
+
+Robert sees: nothing
+
 ## Edge Cases
 - EC-1: Was passiert, wenn …?
 

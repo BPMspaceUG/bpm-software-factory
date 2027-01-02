@@ -11,6 +11,7 @@ Baut auf den Skills aus [mattpocock/skills](https://github.com/mattpocock/skills
 ## Ablage
 
 - **Spec:** das GitHub Issue selbst (Vorlage aus `/to-spec`: Problem Statement, Solution, User Stories, Implementation Decisions, Testing Decisions, Out of Scope). Die Factory ändert den Issue-Text nie.
+  Dazu gehört im Issue-Text eine Zeile `Robert sees: …` pro Seite mit sichtbarer Änderung, ohne sichtbare Änderung `Robert sees: nothing` (Form: `SEE-CHECK.md` im Skill `c-bpm-sk-next-step`). `/to-spec` fragt nicht danach, der Autor ergänzt sie lokal. Ihr Fehlen ist für die Prüfung kein Ablehnungsgrund.
 - **Tickets:** Sub-Issues des Spec-Issues mit nativen Abhängigkeiten („blocked by“). Kein Label `factory` an Tickets.
 - **Domänen-Doku:** `GLOSSARY.md` und `docs/adr/` im Repo (entstehen beim Grillen).
 - **Konfiguration für die Skills:** `docs/agents/*.md` im Repo (von `/setup-matt-pocock-skills`).

@@ -288,7 +288,7 @@ function verifyRepo(setup: string | null) {
   const git = (...a: string[]) => execFileSync("git", ["-C", repo, ...a], { stdio: "ignore" });
   git("init", "-q"); git("add", "-A");
   git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init", "--allow-empty");
-  const r = spawnSync("bash", [VERIFY], { env: { ...process.env, FACTORY_WORK: work }, encoding: "utf8" });
+  const r = spawnSync("bash", [VERIFY], { env: { ...process.env, FACTORY_VERIFY_SLOTS_DIR: "", FACTORY_WORK: work }, encoding: "utf8" });
   let verify: any = null;
   try { verify = JSON.parse(readFileSync(join(work, "verify.json"), "utf8")); } catch {}
   return { code: r.status, verify };

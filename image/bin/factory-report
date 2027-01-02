@@ -11,6 +11,7 @@
 # Phase "Abnahme":  factory-report accepted  "<Zusammenfassung>" --pr <url> --body-file <abnahmebericht>
 #                   factory-report rework    "<Zusammenfassung der Befunde>" --body-file <befunde>
 #                   factory-report unresolved "<Zusammenfassung>" --pr <url> --body-file <bericht>   (nur letzte Runde: nicht bestanden, Mensch entscheidet)
+#                   Enthält der Bericht ein Szenario "⚠️ nicht verifiziert" (Groß-/Kleinschreibung und Markdown-Hervorhebung egal), weist accepted ihn ab (nur rework / unresolved).
 # Immer:            factory-report failed    "<Grund>"
 set -euo pipefail
 
@@ -41,6 +42,11 @@ if [ "${PHASE:-build}" = "accept" ] && { [ "$STATUS" = "checking" ] || { [ "$STA
   STATUS="accepting"; STEP=""
 fi
 [ -n "$SUMMARY" ] || { echo "Zusammenfassung fehlt" >&2; exit 2; }
+# Gegen einen Ersatz oder ohne den echten Dienst geprüft heißt nicht bestanden: nie accepted (#92)
+if { [ "$STAGE" = "accepted" ] || [ "$STAGE" = "review" ]; } && [ -n "$BODY_FILE" ] && [ -f "$BODY_FILE" ] && grep -qiE '⚠(️)?[[:space:]*_]*nicht[[:space:]*_]+verifiziert' "$BODY_FILE"; then
+  echo "accepted abgewiesen: Der Bericht enthält ein Szenario \"⚠️ nicht verifiziert\" (gegen einen Ersatz oder ohne den echten Dienst geprüft). Das zählt als nicht bestanden. Melde stattdessen rework (in der letzten Runde unresolved) mit demselben Bericht." >&2
+  exit 3
+fi
 case "$STAGE" in question|rejected) [ -n "$QUESTION" ] || { echo "$STAGE braucht --question" >&2; exit 2; } ;; esac
 case "$STAGE" in built|accepted|review|unresolved) [ -n "$PR_URL" ] || { echo "$STAGE braucht --pr <url>" >&2; exit 2; } ;; esac
 { [ "$STAGE" = "rework" ] || [ "$STAGE" = "unresolved" ]; } && { [ -n "$BODY_FILE" ] && [ -f "$BODY_FILE" ] || { echo "rework braucht --body-file mit den Befunden" >&2; exit 2; }; }
@@ -93,5 +99,5 @@ case "$STAGE" in
 esac
 
 jq -n --arg status "$STATUS" --arg step "$STEP" --arg phase "$PHASE" --arg summary "$SUMMARY" --arg question "$QUESTION" --arg pr "$PR_URL" --argjson unresolved "$UNRESOLVED" \
-  '{status:$status, step:$step, phase:$phase, summary:$summary, question:$question, pr:$pr, unresolved:$unresolved, at:(now|todate)}' > /work/status.json
+  '{status:$status, step:$step, phase:$phase, summary:$summary, question:$question, pr:$pr, unresolved:$unresolved, at:(now|todate)}' > "${FACTORY_WORK:-/work}/status.json"
 echo "Gemeldet: $STAGE"

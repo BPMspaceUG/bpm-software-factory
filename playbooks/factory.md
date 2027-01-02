@@ -98,12 +98,19 @@ Zwischenstände meldest du in dieser Phase nicht. Am Ende meldest du genau einma
 2. Du bist auf dem Branch des Pull Requests. Führe `factory-verify` aus.
 3. Starte die App (`.factory/setup.json` → `dev`) auf einem freien Port und teste **jedes Szenario selbst im Browser** (Playwright-Skript mit Node, Chromium ist installiert). Halte wichtige Zustände mit `factory-screenshot` fest.
 4. Prüfe zusätzlich kurz auf Offensichtliches: Konsolenfehler, kaputte Darstellung auf 375px, Eingaben, die die App zum Absturz bringen.
-5. Schreibe den **Abnahmebericht** in eine Datei: pro Szenario ✅ / ❌ mit einem Satz Begründung, gefundene Probleme mit Schritten zum Nachstellen, Checks, Screenshots.
+5. Schreibe den **Abnahmebericht** in eine Datei: pro Szenario genau ein Ergebnis (✅ bestanden / ❌ nicht bestanden / ⚠️ nicht verifiziert, siehe unten) mit einem Satz Begründung, gefundene Probleme mit Schritten zum Nachstellen, Checks, Screenshots.
 6. Entscheidung:
-   - **Alle Szenarien bestanden, keine schweren Probleme** → `factory-report accepted "<1–2 Sätze>" --pr <url> --body-file <bericht>`
-   - **Szenario nicht bestanden oder schweres Problem** → `factory-report rework "<1–2 Sätze>" --body-file <befunde>`. Die Befunde müssen ohne Rückfrage verständlich und nachstellbar sein.
-   - **Letzte Runde** (steht in der ersten Nachricht): keine Rückgabe mehr. Bestanden → `accepted`. Nicht bestanden → `factory-report unresolved "<1–2 Sätze>" --pr <url> --body-file <bericht>`. Dann entscheidet der Mensch. **Nie `accepted` melden, wenn ein Szenario nicht bestanden ist.**
+   - **Alle Szenarien ✅, keine schweren Probleme** → `factory-report accepted "<1–2 Sätze>" --pr <url> --body-file <bericht>`
+   - **Ein Szenario ❌ oder ⚠️ nicht verifiziert, oder ein schweres Problem** → `factory-report rework "<1–2 Sätze>" --body-file <befunde>`. Die Befunde müssen ohne Rückfrage verständlich und nachstellbar sein.
+   - **Letzte Runde** (steht in der ersten Nachricht): keine Rückgabe mehr. Alle ✅ → `accepted`. Sonst (auch bei ⚠️ nicht verifiziert) → `factory-report unresolved "<1–2 Sätze>" --pr <url> --body-file <bericht>`. Dann entscheidet der Mensch. **Nie `accepted` melden, wenn ein Szenario ❌ oder ⚠️ nicht verifiziert ist.**
 7. Beenden.
+
+**⚠️ nicht verifiziert** ist das dritte Ergebnis eines Szenarios. Du verwendest es, wenn du das Szenario nicht gegen den echten Dienst prüfen konntest:
+- du hast einen **Ersatz selbst gebaut** (z. B. einen eigenen Redis-Ersatz, einen Fake-Server, einen Stub der API),
+- der Dienst war nur **simuliert** (Mock, In-Memory-Variante, abgefangene Requests),
+- der **echte Dienst ist im Container nicht verfügbar** (nicht erreichbar, nicht gestartet, fehlende Zugangsdaten).
+
+Schreib in den Bericht beim Szenario wörtlich `⚠️ nicht verifiziert` und danach, wogegen du stattdessen geprüft hast und was fehlte. Ein solches Szenario zählt als **nicht bestanden**: Es führt zu `rework` (letzte Runde: `unresolved`), nie zu `accepted`. `factory-report accepted` prüft das: Enthält der Bericht `⚠️ nicht verifiziert` (auch hervorgehoben oder groß geschrieben), bricht es mit Fehler ab und meldet nichts. Verwende die Zeichenfolge deshalb nur für solche Szenarien.
 
 ## Wiederaufnahme
 

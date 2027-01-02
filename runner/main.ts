@@ -5,11 +5,11 @@
 
 import {
   appendFileSync, closeSync, constants, existsSync, fchownSync, fstatSync, mkdirSync, openSync, readFileSync, readSync,
-  rmSync, statSync, writeFileSync, writeSync, chownSync,
+  lstatSync, realpathSync, rmSync, statSync, writeFileSync, writeSync, chownSync,
 } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { availableParallelism } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   boardUrl, createJobSource, createOwnerType, createPrSource, createRunnerSource, fetchOrgRunner, RUNNER_FETCH_TIMEOUT_MS, fetchOpenPrs, inspectFactoryContainers, PR_FETCH_TIMEOUT_MS, METRICS_TAIL_BYTES, readBuildInfo, readDevLinks, readTail, recentRuns, renderStatusPage, type SelfHostedRunnerConfig, startStatusServer, STATUS_DOCKER_TIMEOUT_MS, statusPort,
@@ -38,6 +38,9 @@ export type Config = {
    *  Weitere Läufe warten auf einen freien Verify-Slot. Standard: aus den Kernen des Hosts und containerCpus abgeleitet
    *  (defaultVerifySlots). Ungültige Werte werden mit Log-Eintrag ignoriert. */
   maxParallelVerify?: number;
+  /** Zeitlimit des Build-Gates (#93) in Minuten: so lange darf der Build der Docker-Images auf dem PR-Commit dauern.
+   *  Überschritten zählt als fehlgeschlagener Build. Standard: GATE_TIMEOUT_MINUTES. */
+  buildGateTimeoutMinutes?: number;
   /** Wie oft die Abnahme zurück in die Entwicklung geben darf. Danach entscheidet der Mensch. */
   maxReworks: number;
   /** GitHub-Nutzer, deren Kommentare die Factory als Antwort oder Änderungswunsch annimmt (zusätzlich zum eigenen Login) */
@@ -124,6 +127,12 @@ export function loadConfig(path = CONFIG_PATH): Config {
     const n = typeof v === "number" || (typeof v === "string" && v.trim()) ? Number(v) : NaN;
     if (Number.isInteger(n) && n > 0) { c.maxParallelVerify = n; lastInvalid.delete("maxParallelVerify"); }
     else dropInvalid(c, "maxParallelVerify", "Ganze Zahl ab 1 erwartet, z. B. 2. Es gilt der vom Rechner abgeleitete Standard.");
+  }
+  if ("buildGateTimeoutMinutes" in c) {
+    const v = c.buildGateTimeoutMinutes;
+    const n = typeof v === "number" || (typeof v === "string" && v.trim()) ? Number(v) : NaN;
+    if (Number.isFinite(n) && n > 0) { c.buildGateTimeoutMinutes = n; lastInvalid.delete("buildGateTimeoutMinutes"); }
+    else dropInvalid(c, "buildGateTimeoutMinutes", `Positive Zahl (Minuten) erwartet, z. B. 20. Es gilt der Standard von ${GATE_TIMEOUT_MINUTES} Minuten.`);
   }
   if ("selfHostedRunner" in c) {
     const r = c.selfHostedRunner;
@@ -241,7 +250,8 @@ export function lastFactoryMarker(issue: Issue): { status: string; phase?: Phase
   return null;
 }
 
-/** Wie oft die Abnahme seit der letzten Freigabe bzw. dem letzten Review zurückgegeben hat. */
+/** Rückgaben in den Bau seit der letzten Freigabe bzw. dem letzten Review: aus der Abnahme (rework:accept) und aus dem
+ *  Build-Gate (rework:gate, #94) zusammen. Grundlage für maxReworks. */
 export function reworksSinceApproval(issue: Issue): number {
   let n = 0;
   for (const c of issue.comments.filter(isFactoryComment)) {
@@ -391,12 +401,22 @@ async function listContainers(): Promise<Container[]> {
 }
 
 export function buildPrompt(cfg: Config, repo: string, issue: Issue, phase: Phase, mode: Mode, prUrl?: string, extra?: string): string {
+  // Rückgabe aus dem Build-Gate (#93) statt aus der Abnahme: der letzte Factory-Kommentar trägt GATE_MARKER
+  const marker = lastFactoryMarker(issue);
+  const fromGate = !!marker && `${marker.status}:${marker.phase}` === GATE_MARKER;
+  // failed am Limit aus dem Build-Gate (#94): gleicher Marker wie ein normaler Bau-Fehler, erkennbar an der Überschrift
+  const lastFactory = [...issue.comments].reverse().find((c) => isFactoryComment(c) && /<!-- software-factory:\w+(?::\w+)? -->/.test(c.body));
+  const gateFailed = !!marker && `${marker.status}:${marker.phase}` === GATE_FAILED_MARKER && !!lastFactory?.body.includes(GATE_FAILED_TITLE);
   const modeText: Record<Mode, string> = {
     new: "Neuer Lauf",
     answer: "Fortsetzung nach einer Antwort des Menschen (siehe letzte Kommentare)",
     "change-request": `Änderungswunsch zum offenen PR ${prUrl ?? ""} (siehe letzte Kommentare). Arbeite auf demselben Branch weiter, keinen neuen PR öffnen.`,
-    retry: "Erneuter Versuch nach einem Fehler (siehe letzte Kommentare für Hinweise)",
-    rework: `Rückgabe aus der Abnahme: Behebe die Befunde aus dem letzten Kommentar „Abnahme nicht bestanden" am offenen PR ${prUrl ?? ""}.`,
+    retry: gateFailed
+      ? `Erneuter Versuch nach dem Build-Gate: Das Docker-Image baute auf dem Stand des PR ${prUrl ?? ""} nicht. Behebe die Befunde aus dem letzten Kommentar „${GATE_FAILED_TITLE}“ (Grund und Ende des Build-Logs) auf demselben Branch und beachte die Hinweise danach.`
+      : "Erneuter Versuch nach einem Fehler (siehe letzte Kommentare für Hinweise)",
+    rework: fromGate
+      ? `Rückgabe aus dem Build-Gate: Das Docker-Image baut auf dem Stand des PR ${prUrl ?? ""} nicht. Behebe die Befunde aus dem letzten Kommentar „Build-Gate: Docker-Image baut nicht“ (Grund und Ende des Build-Logs) auf demselben Branch.`
+      : `Rückgabe aus der Abnahme: Behebe die Befunde aus dem letzten Kommentar „Abnahme nicht bestanden“ am offenen PR ${prUrl ?? ""}.`,
   };
   // Kommentare von nicht berechtigten Personen bekommt der Agent nicht zu sehen
   const comments = issue.comments.map((c) => {
@@ -502,6 +522,267 @@ async function checkBuild(repo: string, issue: number, dir: string, prUrl?: stri
   return null;
 }
 
+// ---------- Build-Gate (#93) ----------
+// Nach einem gültigen "built" baut der Runner die Docker-Images des Repos auf genau dem gepushten Commit.
+// Das Gate läuft im Hintergrund (siehe startBuildGate), die Hauptschleife wartet nicht darauf.
+// Baut das Image nicht, geht das Issue als Rückgabe zurück in den Bau, nie in die Abnahme oder auf review.
+
+export const GATE_COMPOSE_FILE = "docker-compose.FACTORY.yml";
+/** Marker des Gate-Kommentars. Status "rework" wie bei der Abnahme: Der nächste Bau läuft im Modus rework. */
+export const GATE_MARKER = "rework:gate";
+/** Standard-Zeitlimit des Gates in Minuten (Config: buildGateTimeoutMinutes) */
+export const GATE_TIMEOUT_MINUTES = 20;
+
+export type GatePlan = { kind: "compose" | "dockerfile"; file: string; project: string; build: string[]; cleanup: string[][] };
+
+/** Was das Gate baut: docker-compose.FACTORY.yml, sonst Dockerfile, sonst nichts (null = Gate übersprungen).
+ *  Eigenes Compose-Projekt bzw. eigener Image-Tag pro Issue, damit parallele Läufe nicht kollidieren. */
+export function buildGatePlan(repo: string, issue: number, sha: string, has: (file: string) => boolean): GatePlan | null {
+  const project = `sf-gate-${repoSlug(repo)}-${issue}`;
+  if (has(GATE_COMPOSE_FILE)) {
+    const compose = ["docker", "compose", "-p", project, "-f", GATE_COMPOSE_FILE];
+    return { kind: "compose", file: GATE_COMPOSE_FILE, project, build: [...compose, "build"],
+      cleanup: [[...compose, "down", "--volumes", "--remove-orphans"]] };
+  }
+  if (has("Dockerfile")) {
+    const tag = `${project}:${sha.slice(0, 12)}`;
+    return { kind: "dockerfile", file: "Dockerfile", project, build: ["docker", "build", "-t", tag, "-f", "Dockerfile", "."],
+      cleanup: [["docker", "image", "rm", "-f", tag]] };
+  }
+  return null;
+}
+
+/** Compose-Plan mit Override-Datei (`overrideFile`, Inhalt `override`): Jeder Dienst mit build wird unter einem eigenen
+ *  Tag des Gates gebaut (sf-gate-<repo>-<issue>-<dienst>:<sha12>), egal was in `image:` steht. So kann der PR kein Image
+ *  des Servers (z. B. das Job-Image oder postgres:16) mit seinem Stand überschreiben. Aufräumen entfernt genau diese Tags.
+ *  `config` = Ausgabe von `docker compose config --format json`. */
+export function composeGateOverride(plan: GatePlan, config: any, sha: string, overrideFile: string): GatePlan & { override: { services: Record<string, { image: string }> } } {
+  const services: Record<string, { image: string }> = {};
+  const used = new Set<string>();
+  for (const [name, svc] of Object.entries<any>(config?.services ?? {})) {
+    if (!svc?.build) continue;
+    const base = `${plan.project}-${repoSlug(name).replace(/^-+|-+$/g, "") || "service"}`;
+    let repoName = base;
+    for (let i = 2; used.has(repoName); i++) repoName = `${base}-${i}`;
+    used.add(repoName);
+    services[name] = { image: `${repoName}:${sha.slice(0, 12)}` };
+  }
+  const compose = ["docker", "compose", "-p", plan.project, "-f", plan.file, "-f", overrideFile];
+  const tags = Object.values(services).map((s) => s.image);
+  return { ...plan, override: { services }, build: [...compose, "build"],
+    cleanup: [[...compose, "down", "--volumes", "--remove-orphans"], ...(tags.length ? [["docker", "image", "rm", "-f", ...tags]] : [])] };
+}
+
+/** Ergebnis des Gate-Builds. timedOut: vom Runner nach dem Zeitlimit abgebrochen.
+ *  refused: nicht gebaut, weil die Compose-Datei unzulässig ist (Grund, siehe composeGateViolation). */
+export type GateResult = { exitCode: number; timedOut: boolean; output: string; refused?: string };
+/** Marker des Gate-Kommentars, wenn maxReworks aufgebraucht ist (#94): Neuversuch nach Hinweis startet wieder einen Bau. */
+export const GATE_FAILED_MARKER = "failed:build";
+/** Überschrift des Gate-Kommentars bei failed am Limit: unterscheidet ihn vom normalen Bau-Fehler (gleicher Marker). */
+export const GATE_FAILED_TITLE = "Build-Gate: Docker-Image baut nicht, Rückgaben aufgebraucht";
+/** Was nach dem Gate passiert. Rein und ohne Docker testbar. */
+export type GateDecision =
+  | { next: "continue" }
+  | { next: "rework"; status: "working"; marker: typeof GATE_MARKER; comment: string }
+  | { next: "failed"; status: "failed"; marker: typeof GATE_FAILED_MARKER; comment: string };
+/** reworks = Rückgaben seit der letzten Freigabe bzw. dem letzten Review (Gate und Abnahme zusammen, reworksSinceApproval). */
+export type GateOpts = { sha: string; timeoutMinutes: number; reworks: number; maxReworks: number };
+
+/** Letzte Zeilen des Build-Logs für den öffentlichen Kommentar: geschwärzt, gekürzt, ohne Codeblock-Zäune. */
+export function gateLogTail(output: string, maxLines = 60, maxChars = 3000): string {
+  const tail = output.trimEnd().split("\n").slice(-maxLines).join("\n").slice(-maxChars);
+  return redact(tail).replace(/```/g, "'''").trim();
+}
+
+/** Entscheidung nach dem Gate: erfolgreich oder übersprungen → weiter; fehlgeschlagen oder Zeitlimit → Rückgabe in den Bau,
+ *  bei aufgebrauchtem maxReworks → failed (#94). Nie review mit einem Image, das nicht baut. */
+export function buildGateDecision(plan: GatePlan | null, result: GateResult | null, opts: GateOpts): GateDecision {
+  if (!plan || !result || (result.exitCode === 0 && !result.timedOut)) return { next: "continue" };
+  const cmd = plan.kind === "compose" ? `docker compose -f ${plan.file} build` : `docker build -f ${plan.file} .`;
+  const at = `auf dem Commit \`${opts.sha.slice(0, 7)}\` des Pull Requests`;
+  const reason = result.refused
+    ? `\`${cmd}\` wurde ${at} nicht ausgeführt: ${result.refused}`
+    : result.timedOut
+    ? `\`${cmd}\` hat ${at} das Zeitlimit von ${opts.timeoutMinutes} Minuten überschritten und wurde abgebrochen. Das zählt als fehlgeschlagener Build.`
+    : `\`${cmd}\` ist ${at} fehlgeschlagen (Exit-Code ${result.exitCode}).`;
+  const tail = gateLogTail(result.output);
+  const log = tail ? "Ende des Build-Logs:\n```\n" + tail + "\n```\n\n" : "";
+  if (opts.reworks >= opts.maxReworks) {
+    return {
+      next: "failed", status: "failed", marker: GATE_FAILED_MARKER,
+      comment: `### 🧱 ${GATE_FAILED_TITLE}\n\n**Grund:** ${reason}\n\n` + log +
+        `Seit der letzten Freigabe gab es bereits ${opts.reworks} Rückgaben aus Build-Gate und Abnahme (Limit \`maxReworks\`: ${opts.maxReworks}). ` +
+        `Die Factory gibt deshalb nicht noch einmal in den Bau zurück, und ohne baubares Image geht der Pull Request nicht ins Review.\n\n` +
+        `_Schreib einen Kommentar mit einem Hinweis (z. B. was am Build zu ändern ist), dann versucht die Factory es erneut: ` +
+        `neuer Bau auf demselben Branch, danach wieder das Build-Gate._`,
+    };
+  }
+  return {
+    next: "rework", status: "working", marker: GATE_MARKER,
+    comment: `### 🧱 Build-Gate: Docker-Image baut nicht\n\n**Grund:** ${reason}\n\n` +
+      log +
+      `Das Issue geht zurück in den Bau. Sorge dafür, dass \`${cmd}\` auf dem Stand des Pull Requests durchläuft ` +
+      `(z. B. \`.dockerignore\`, \`COPY\`-Pfade, Abhängigkeiten), dann \`factory-verify\` und erneut pushen. ` +
+      `In die Abnahme geht der Pull Request erst, wenn das Image baut.`,
+  };
+}
+
+/** Der Runner baut als root mit Zugangsdaten in seiner Umgebung. Eine Compose-Datei aus dem PR darf deshalb nichts
+ *  außerhalb des Klons in den Build holen (Kontexte, Dockerfile, Secrets) und keine Host-Rechte bekommen.
+ *  `config` = Ausgabe von `docker compose config --format json` (Pfade absolut). null = zulässig, sonst der Grund. */
+export function composeGateViolation(config: any, root: string): string | null {
+  const real = (p: string) => { try { return realpathSync(p); } catch { return resolve(p); } };
+  const top = real(root);
+  const inside = (p: string) => { const r = real(p); return r === top || r.startsWith(top + sep); };
+  const remote = (p: string) => /^[a-z][a-z0-9+.-]*:\/\//i.test(p) || p.startsWith("git@");
+  for (const [name, svc] of Object.entries<any>(config?.services ?? {})) {
+    const b = svc?.build;
+    if (!b) continue;
+    const context = typeof b === "string" ? b : String(b.context ?? ".");
+    const ctx = isAbsolute(context) ? context : join(root, context);
+    if (!remote(context) && !inside(ctx)) return `Der Build-Kontext von \`${name}\` liegt außerhalb des Repos.`;
+    if (typeof b !== "object") continue;
+    if (typeof b.dockerfile === "string" && !remote(context) && !inside(isAbsolute(b.dockerfile) ? b.dockerfile : join(ctx, b.dockerfile))) {
+      return `Das Dockerfile von \`${name}\` liegt außerhalb des Repos.`;
+    }
+    for (const [k, v] of Object.entries<any>(b.additional_contexts ?? {})) {
+      const p = String(v);
+      if (!remote(p) && !/^(docker-image|service|oci-layout|target):/.test(p) && !inside(isAbsolute(p) ? p : join(root, p))) {
+        return `Der zusätzliche Build-Kontext \`${k}\` von \`${name}\` liegt außerhalb des Repos.`;
+      }
+    }
+    if (b.ssh) return `Der Build von \`${name}\` verlangt ssh, das gibt das Gate nicht frei.`;
+    if (b.network === "host") return `Der Build von \`${name}\` verlangt network: host, das gibt das Gate nicht frei.`;
+    if (b.privileged || (Array.isArray(b.entitlements) && b.entitlements.length)) return `Der Build von \`${name}\` verlangt privileged bzw. entitlements, das gibt das Gate nicht frei.`;
+    // cache_to schreibt (lokal: beliebige Pfade des Servers, Registry: mit den Zugangsdaten des Runners)
+    if (b.cache_to !== undefined && (!Array.isArray(b.cache_to) || b.cache_to.length)) return `Der Build von \`${name}\` verlangt cache_to, das gibt das Gate nicht frei.`;
+    // cache_from vom Typ local liest beliebige Pfade des Servers
+    if ([b.cache_from ?? []].flat().some((x: unknown) => /(^|,)\s*type\s*=\s*local\b/i.test(String(x)))) return `Der Build von \`${name}\` verlangt ein lokales cache_from, das gibt das Gate nicht frei.`;
+    // tags würden Images des Servers (z. B. das Job-Image) mit dem Stand des PR überschreiben
+    if (b.tags !== undefined && (!Array.isArray(b.tags) || b.tags.length)) return `Der Build von \`${name}\` setzt tags, das gibt das Gate nicht frei (es baut unter eigenen Tags).`;
+  }
+  for (const [k, v] of Object.entries<any>(config?.secrets ?? {})) {
+    if (typeof v?.file === "string" && !inside(isAbsolute(v.file) ? v.file : join(root, v.file))) return `Das Secret \`${k}\` liegt außerhalb des Repos.`;
+  }
+  return null;
+}
+
+/** Nur das Nötigste aus der Umgebung des Runners: Build-Argumente aus der Compose-Datei können Variablen einsetzen. */
+function gateEnv(): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const k of ["PATH", "HOME", "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG", "DOCKER_CERT_PATH", "DOCKER_TLS_VERIFY"]) {
+    if (process.env[k]) env[k] = process.env[k]!;
+  }
+  return env;
+}
+
+/** Führt einen Gate-Befehl im Klon aus. Anders als run(): Ausgabe auch bei Fehler und Zeitüberschreitung, eigene Umgebung.
+ *  Nach dem Zeitlimit SIGTERM, nach `graceMs` SIGKILL; danach kehrt es zurück, auch wenn Enkelprozesse die Pipes offen halten.
+ *  stdout = nur die Standardausgabe (z. B. JSON von `docker compose config`), output = stdout und stderr für das Log. */
+export async function gateExec(cmd: string[], cwd: string, timeoutMs: number, graceMs = 10_000): Promise<GateResult & { stdout: string }> {
+  const proc = Bun.spawn(cmd, { cwd, stdin: "ignore", stdout: "pipe", stderr: "pipe", env: gateEnv() });
+  const out: string[] = [], err: string[] = [];
+  const collect = async (stream: ReadableStream<Uint8Array>, into: string[]) => {
+    const dec = new TextDecoder();
+    try { for await (const chunk of stream as any) into.push(dec.decode(chunk, { stream: true })); } catch {}
+  };
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | undefined, killTimer: ReturnType<typeof setTimeout> | undefined;
+  const done = Promise.all([collect(proc.stdout, out), collect(proc.stderr, err), proc.exited]).then(([, , code]) => code as number);
+  const expired = new Promise<number>((res) => {
+    timer = setTimeout(() => {
+      timedOut = true;
+      try { proc.kill("SIGTERM"); } catch {}
+      killTimer = setTimeout(() => { try { proc.kill("SIGKILL"); } catch {} res(137); }, graceMs);
+    }, timeoutMs);
+  });
+  const code = await Promise.race([done, expired]).finally(() => { clearTimeout(timer); clearTimeout(killTimer); });
+  const stdout = out.join(""), stderr = err.join("");
+  return { exitCode: code, timedOut, stdout, output: [stdout, stderr].filter((t) => t.trim()).join("\n") };
+}
+
+/** Wertet `docker compose config --format json` aus: Zeitlimit, ungültige Datei oder unzulässiger Inhalt → refused,
+ *  sonst die ausgewertete Konfiguration. Gelesen wird nur stdout, Warnungen auf stderr stören nicht. */
+export function composeConfigCheck(exec: GateResult & { stdout: string }, root: string, timeoutMinutes: number): { config: any } | { refused: string } {
+  if (exec.timedOut) return { refused: `\`docker compose config\` hat das Zeitlimit von ${timeoutMinutes} Minuten überschritten und wurde abgebrochen.` };
+  if (exec.exitCode !== 0) return { refused: "Die Compose-Datei ist ungültig (`docker compose config` schlägt fehl)." };
+  let config: any = null;
+  try { config = JSON.parse(exec.stdout); } catch {}
+  if (!config || typeof config !== "object") return { refused: "Die Compose-Datei ließ sich nicht auswerten." };
+  const violation = composeGateViolation(config, root);
+  return violation ? { refused: violation } : { config };
+}
+
+/** Baut die Images des Repos auf dem Commit `sha` (frischer Klon des Branches factory/<issue>) und räumt danach auf.
+ *  Wirft nur, wenn das Gate selbst nicht laufen konnte (z. B. Klon fehlgeschlagen). */
+async function runBuildGate(cfg: Config, repo: string, issue: number, sha: string, reworks: number): Promise<GateDecision> {
+  const dir = join(cfg.dataDir, "gate", `${repo.replace("/", "__")}__${issue}`);
+  const override = `${dir}.override.yml`;
+  rmSync(dir, { recursive: true, force: true });
+  rmSync(override, { force: true });
+  mkdirSync(dirname(dir), { recursive: true });
+  const opts: GateOpts = { sha, timeoutMinutes: cfg.buildGateTimeoutMinutes ?? GATE_TIMEOUT_MINUTES, reworks, maxReworks: cfg.maxReworks };
+  let plan: GatePlan | null = null;
+  try {
+    await run(["gh", "repo", "clone", repo, dir, "--", "--quiet", "--depth", "50", "--single-branch", "--branch", `factory/${issue}`], { timeoutMs: 10 * 60_000 });
+    await run(["git", "-C", dir, "checkout", "--quiet", "--detach", sha]);
+    // Nur normale Dateien, keine Symlinks auf Dateien des Servers
+    plan = buildGatePlan(repo, issue, sha, (f) => { try { return lstatSync(join(dir, f)).isFile(); } catch { return false; } });
+    if (!plan) { log("gate:skipped", { repo, issue, sha }); return buildGateDecision(null, null, opts); }
+    log("gate:building", { repo, issue, sha, kind: plan.kind, project: plan.project });
+    let result: GateResult | null = null;
+    if (plan.kind === "compose") {
+      const CONFIG_MINUTES = 2;
+      const config = await gateExec(["docker", "compose", "-p", plan.project, "-f", plan.file, "config", "--format", "json"], dir, CONFIG_MINUTES * 60_000);
+      const check = composeConfigCheck(config, dir, CONFIG_MINUTES);
+      if ("refused" in check) result = { exitCode: config.exitCode || 1, timedOut: config.timedOut, output: config.exitCode !== 0 ? config.output : "", refused: check.refused };
+      else {
+        // Eigene Tags für alle gebauten Images; die Override-Datei liegt außerhalb des Klons
+        const gated = composeGateOverride(plan, check.config, sha, override);
+        writeFileSync(override, JSON.stringify(gated.override, null, 2));
+        plan = gated;
+      }
+    }
+    result ??= await gateExec(plan.build, dir, opts.timeoutMinutes * 60_000);
+    log("gate:finished", { repo, issue, sha, kind: plan.kind, exitCode: result.exitCode, timedOut: result.timedOut, refused: result.refused ?? null });
+    return buildGateDecision(plan, result, opts);
+  } finally {
+    for (const cmd of plan?.cleanup ?? []) await gateExec(cmd, dir, 5 * 60_000).catch(() => {});
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(override, { force: true });
+  }
+}
+
+// Das Gate läuft neben der Hauptschleife (Abnahme-Befund S-11): finish() startet es und kehrt sofort zurück, der
+// beendete Bau-Container bleibt bis zum Ergebnis liegen. tick() ruft finish() in jedem Durchlauf erneut auf und wertet
+// das Ergebnis aus, sobald es da ist. Andere Issues und Repos laufen währenddessen normal weiter.
+// Nach einem Neustart des Runners ist die Liste leer, das Gate startet dann für den liegenden Container neu.
+type GateOutcome = { issue: Issue; decision: GateDecision } | { error: string };
+type GateTask = { sha: string; done: Promise<void>; outcome?: GateOutcome };
+const gates = new Map<string, GateTask>(); // Schlüssel: crashKey(repo, issue)
+
+/** Laufende Gates (noch ohne Ergebnis): belegen je einen Platz aus maxParallel. */
+const runningGates = () => [...gates.values()].filter((t) => !t.outcome).length;
+
+/** Startet das Gate im Hintergrund. Wirft nie; Fehler landen als { error } im Ergebnis. */
+function startBuildGate(cfg: Config, repo: string, issue: number, sha: string): void {
+  const task: GateTask = { sha, done: Promise.resolve() };
+  task.done = (async () => {
+    try {
+      // Rückgaben aus Gate und Abnahme seit der letzten Freigabe zählen gemeinsam gegen maxReworks (#94)
+      const gateIssue = JSON.parse(await gh(["issue", "view", String(issue), "-R", repo, "--json", "number,title,body,url,labels,comments"])) as Issue;
+      task.outcome = { issue: gateIssue, decision: await runBuildGate(cfg, repo, issue, sha, reworksSinceApproval(gateIssue)) };
+    } catch (e) {
+      task.outcome = { error: redact(`Das Build-Gate konnte nicht laufen: ${String(e).slice(0, 500)}`) };
+    }
+  })();
+  gates.set(crashKey(repo, issue), task);
+  log("gate:started", { repo, issue, sha });
+}
+
+/** Für Tests: wartet, bis alle laufenden Gates ein Ergebnis haben. */
+export const settleBuildGates = () => Promise.all([...gates.values()].map((t) => t.done));
+
 /** Exit-Code von factory-claude/factory-implement-spec: Claude-Aufruf nach Sub-Agent-Stopp ohne Erfolg beendet */
 export const STOP_EXIT = 75;
 
@@ -563,6 +844,10 @@ export function subagentStopCause(stop: SubagentStop, stream: string): string {
 
 /** Wertet einen beendeten Container aus und räumt ihn weg. `reason` = Grund, warum der Runner ihn beendet hat. */
 async function finish(cfg: Config, c: Container, reason?: string) {
+  const gateKey = crashKey(c.repo, c.issue);
+  // Build-Gate läuft noch: Container liegen lassen, nächster Durchlauf schaut wieder
+  const pendingGate = gates.get(gateKey);
+  if (!reason && pendingGate && !pendingGate.outcome) return;
   const dir = jobDir(cfg, c.repo, c.issue);
   const status: { status?: string; step?: string; pr?: string; unresolved?: boolean } = readJobJson(join(dir, "status.json")) ?? {};
   let result: any = {};
@@ -583,8 +868,23 @@ async function finish(cfg: Config, c: Container, reason?: string) {
   if (!problem && !(status.status && endStates[c.phase].includes(status.status))) problem = "Der Lauf hat kein Ergebnis gemeldet.";
   if (!problem && (c.exitCode !== 0 || result.is_error)) problem = `Claude Code wurde mit einem Fehler beendet (Exit-Code ${c.exitCode}).`;
   if (!problem && c.phase === "build" && status.status === "accepting") problem = await checkBuild(c.repo, c.issue, dir, status.pr);
+  // Build-Gate (#93): erst wenn das Image auf dem gepushten Commit baut, geht es in die Abnahme
+  let gate: GateDecision = { next: "continue" };
+  let gateIssue: Issue | null = null; // für die Rückgabe unten wiederverwendet, kein zweites gh issue view
+  if (!problem && c.phase === "build" && status.status === "accepting") {
+    const sha = String(readJobJson(join(dir, "verify.json"))?.sha ?? "");
+    const task = gates.get(gateKey);
+    // Noch kein Gate für diesen Stand: im Hintergrund starten, Auswertung in einem späteren Durchlauf
+    if (!task || task.sha !== sha) { startBuildGate(cfg, c.repo, c.issue, sha); return; }
+    gates.delete(gateKey);
+    const outcome = task.outcome!;
+    if ("error" in outcome) problem = outcome.error;
+    else { gate = outcome.decision; gateIssue = outcome.issue; }
+  }
+  else if (gates.get(gateKey)?.outcome) gates.delete(gateKey); // fertiges Gate eines überholten Stands verwerfen
   const ended = !problem;
-  const metricStatus = ended ? (status.status === "review" && status.unresolved ? "unresolved" : status.status) : "failed";
+  const metricStatus = !ended ? "failed" : gate.next !== "continue" ? gate.status
+    : status.status === "review" && status.unresolved ? "unresolved" : status.status;
 
   log("job:finished", {
     repo: c.repo, issue: c.issue, phase: c.phase, exitCode: c.exitCode, status: metricStatus, problem,
@@ -613,6 +913,12 @@ async function finish(cfg: Config, c: Container, reason?: string) {
 
   if (ended) {
     setState(cfg, c.repo, c.issue, {});
+    if (gate.next !== "continue") { // Rückgabe in den Bau oder, bei aufgebrauchtem maxReworks, failed
+      const issue = gateIssue!;
+      await setStage(c.repo, issue, gate.status);
+      await syncBoard(cfg, issue.url, gate.status);
+      await comment(c.repo, c.issue, gate.marker, gate.comment);
+    }
   } else {
     let detail = stopped ? String(stop.message ?? "").slice(-1500) : typeof result.result === "string" ? result.result.slice(-1500) : "";
     if (!detail) detail = errTail.slice(-800);
@@ -1089,6 +1395,8 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
       if (status) await syncBoard(cfg, issue.url, status, step);
       continue;
     }
+    // Build-Gate für dieses Issue läuft (oder ist noch nicht ausgewertet): noch keine Abnahme starten
+    if (gates.has(crashKey(repo, issue.number))) continue;
     if (!status) { await setStage(repo, issue, "new"); }
     const current = stageOf(issue)!;
     await syncBoard(cfg, issue.url, current);
@@ -1156,9 +1464,13 @@ async function tick(cfg: Config) {
       log("finish:error", { repo: c.repo, issue: c.issue, error: String(e) });
     }
   }
-  containers = (await listContainers()).filter((c) => c.running);
+  const all = await listContainers();
+  // Gate-Ergebnis ohne liegenden Bau-Container (z. B. von Hand entfernt): verwerfen, sonst bliebe das Issue gesperrt
+  for (const [key, t] of gates) if (t.outcome && !all.some((c) => crashKey(c.repo, c.issue) === key)) gates.delete(key);
+  containers = all.filter((c) => c.running);
   const improving = await improveRunning(cfg);
-  const slots = { free: cfg.maxParallel - containers.length - (improving ? 1 : 0) };
+  // Ein laufendes Build-Gate belegt einen Platz wie ein Job (Docker-Build auf dem Server)
+  const slots = { free: cfg.maxParallel - containers.length - runningGates() - (improving ? 1 : 0) };
 
   // Vorschauen entfernter Repos vor den Repo-Durchläufen wegräumen, damit ihre Slots frei sind
   await cleanupOrphanPreviews(cfg).catch((e) => log("preview:error", { error: String(e) }));

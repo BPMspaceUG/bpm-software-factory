@@ -1,0 +1,121 @@
+#!/usr/bin/env bash
+# Umsetzungsschritt des Pocock-Workflows (vom Entrypoint genutzt, nicht vom Agenten): /implement-spec über factory-claude.
+#
+#   factory-implement-spec "<prompt>"      (braucht wie factory-claude FACTORY_PLAYBOOK, MODEL; dazu REPO, ISSUE, BRANCH)
+#
+# Endet ein Aufruf nach dem Stopp eines Ticket-Sub-Agents (factory-claude endet mit 75: hängender Aufruf beendet
+# oder Claude Code mit Fehler beendet; oder Claude Code endet mit 0, hat in diesem Aufruf aber einen Stopp
+# festgehalten, so wie bei ico-edums-testing#83), übernimmt
+# factory-subagent-stop den Stand dieses Tickets, wenn die Checks grün sind (#84). Danach startet ein frischer
+# /implement-spec-Aufruf mit demselben Prompt und einem Hinweis, dass das Ticket erledigt ist; er macht mit den
+# übrigen offenen Tickets weiter. Höchstens FACTORY_MAX_SUBAGENT_STOPS (Standard 10) solche Stopps pro Lauf.
+#
+# Rote Checks auf dem Stand des Tickets (#85): genau ein Neuversuch pro Ticket und Lauf. Ein frischer
+# /implement-spec-Aufruf bekommt den Hinweis, dass Ticket #N gestoppt wurde und welche Checks rot waren (und woran
+# der Sub-Agent hing); er soll das Ticket zuerst fertigstellen und dann mit den übrigen weitermachen. Die rote
+# Stopp-Akte wandert dafür nach subagent-stops.jsonl. Scheitert der Neuversuch, endet der Schritt mit dem Exit-Code
+# des Neuversuchs (75 bei einem Stopp), kein dritter Versuch; subagent-stop.json bekommt retried: true und
+# retried_ticket: N, damit der Runner im Fehlerkommentar den einmaligen Neuversuch von Ticket #N nennt:
+#   - im Neuversuch wieder gestoppt (rot oder nicht zuzuordnen, z. B. Sub-Agent ohne Ticketnummer): die neue Stopp-Akte,
+#   - ohne Stopp gescheitert: die rote Stopp-Akte von Ticket #N kommt zurück, mit retry_exit = Exit-Code des Neuversuchs.
+# Ein roter Stopp eines anderen Tickets während des Neuversuchs zählt als erster Stopp dieses Tickets.
+#
+# Nicht zuzuordnender Stopp (factory-subagent-stop Exit 2): Exit 75, subagent-stop.json bleibt für den Runner.
+# Ausnahme: Claude Code hat sich nach dem Stopp eines Sub-Agents ohne Ticketnummer selbst mit 0 beendet; dann zählt
+# der Aufruf als erfolgreich (Exit 0) wie ohne Stopp.
+#
+# Exit-Code: der des letzten Claude-Aufrufs (75 = Aufruf nach Sub-Agent-Stopp ohne Erfolg beendet, nicht übernommen).
+set -uo pipefail
+
+PROMPT="${1:?Prompt fehlt}"
+WORKDIR="${FACTORY_WORK:-/work}"
+STOP_EXIT=75
+MAX="${FACTORY_MAX_SUBAGENT_STOPS:-10}"
+export FACTORY_STEP="${FACTORY_STEP:-implement-spec}"
+
+STOP_FILE="$WORKDIR/subagent-stop.json"
+declare -A RETRIED=() # Tickets, die in diesem Lauf schon einmal neu versucht wurden
+RETRYING=""           # Ticket, dessen Neuversuch der letzte Claude-Aufruf war
+RED_STOP=""           # dessen rote Stopp-Akte, falls der Neuversuch ohne Stopp scheitert
+
+SELF_ENDED=0          # 1 = der letzte Aufruf endete mit 0, hatte aber einen Stopp (als 75 behandelt)
+
+# Ein factory-claude-Aufruf; setzt CODE. Hat er einen Stopp festgehalten und endete trotzdem mit 0 (Claude Code hat sich
+# nach der Meldung selbst beendet), zählt er wie ein Stopp (75): Ob Claude Code danach hängt oder nicht, macht keinen
+# Unterschied. Neu heißt: subagent-stop.json ist nach dem Aufruf anders als davor (z. B. Akte aus /to-tickets).
+stop_sig() { cksum < "$STOP_FILE" 2>/dev/null; }
+claude_call() {
+  local before; before=$(stop_sig)
+  factory-claude "$1"; CODE=$?; SELF_ENDED=0
+  if [ $CODE -eq 0 ] && [ -f "$STOP_FILE" ] && [ "$(stop_sig)" != "$before" ]; then
+    echo "[factory] Claude Code hat sich nach der Stopp-Meldung selbst beendet, der Stopp wird behandelt" >&2
+    CODE=$STOP_EXIT; SELF_ENDED=1
+  fi
+}
+
+# Frischer /implement-spec-Aufruf mit demselben Prompt und einem Hinweis der Factory
+call_with_hint() {
+  claude_call "$PROMPT
+
+Hinweis der Factory: $1"
+}
+
+# Schritt endet mit CODE. Nach einem Neuversuch nennt die Stopp-Akte das neu versuchte Ticket (siehe oben).
+fail() {
+  if [ -n "$RETRYING" ]; then
+    if [ -f "$STOP_FILE" ]; then # im Neuversuch wieder gestoppt
+      jq --argjson t "$RETRYING" '.retried = true | .retried_ticket = $t' "$STOP_FILE"
+    else
+      jq --argjson t "$RETRYING" --argjson c "$CODE" '.retried = true | .retried_ticket = $t | .retry_exit = $c' <<<"$RED_STOP"
+    fi > "$STOP_FILE.tmp" && mv "$STOP_FILE.tmp" "$STOP_FILE"
+  fi
+  exit "$CODE"
+}
+
+claude_call "$PROMPT"
+HANDLED=0
+while [ $CODE -eq $STOP_EXIT ] && [ $HANDLED -lt "$MAX" ]; do
+  factory-subagent-stop; SALVAGE=$?
+  TICKET=$(jq -r '.ticket // empty' "$STOP_FILE" 2>/dev/null)
+  if [ $SALVAGE -ne 0 ]; then
+    # Rot oder nicht zuzuordnen, und das Ticket hatte seinen Neuversuch schon: Lauf endet (Runner meldet failed)
+    if [ -n "$TICKET" ] && [ -n "${RETRIED[$TICKET]:-}" ]; then
+      echo "[factory] Ticket #$TICKET wurde schon einmal neu versucht, kein weiterer Versuch" >&2
+      RETRYING=$TICKET; fail
+    fi
+    if [ $SALVAGE -eq 2 ] && [ $SELF_ENDED -eq 1 ] && [ -z "$TICKET" ]; then
+      # Erledigt: Akte in den Verlauf, damit ein späterer Fehler nicht als dieser Stopp gemeldet wird
+      jq -c . "$STOP_FILE" >> "$WORKDIR/subagent-stops.jsonl" && rm -f "$STOP_FILE"
+      echo "[factory] Sub-Agent ohne Ticketnummer gestoppt, Claude Code hat sich danach erfolgreich beendet" >&2; CODE=0; break
+    fi
+    [ $SALVAGE -eq 1 ] || fail
+  else
+    LAST=$(tail -n 1 "$WORKDIR/subagent-stops.jsonl")
+    TICKET=$(jq -r '.ticket' <<<"$LAST")
+  fi
+  HANDLED=$((HANDLED + 1))
+  if [ $SALVAGE -eq 1 ]; then
+    # Rote Checks: einmaliger Neuversuch für dieses Ticket; die rote Akte wandert in den Verlauf
+    FAILED=$(jq -r '[.salvage.failed[]? | "`" + . + "`"] | join(", ")' "$STOP_FILE")
+    CAUSE=$(jq -r '.cause.text // empty' "$STOP_FILE" | tr '\n' ' ')
+    RED_STOP=$(jq -c . "$STOP_FILE")
+    echo "$RED_STOP" >> "$WORKDIR/subagent-stops.jsonl" && rm -f "$STOP_FILE"
+    RETRIED[$TICKET]=1; RETRYING=$TICKET
+    echo "[factory] Neuversuch für Ticket #$TICKET nach Stopp des Sub-Agents mit roten Checks" >&2
+    call_with_hint "Der Sub-Agent für Ticket #$TICKET wurde nach seinem letzten Turn gestoppt, und sein Stand hat die Checks aus .factory/setup.json nicht bestanden (rot: ${FAILED:-unbekannt}).${CAUSE:+ $CAUSE}
+Der Stand ist nicht committet. Stelle zuerst Ticket #$TICKET fertig, bis die Checks grün sind, und mach danach mit den übrigen offenen Tickets weiter (Entwurfs-PR wie gewohnt anlegen bzw. weiter nutzen). Warte nicht auf Hintergrundprozesse, die sich nicht selbst beenden (z. B. Watch-Modus oder Dev-Server). Das ist der einzige Neuversuch für dieses Ticket."
+    continue
+  fi
+  RETRYING=""
+  SHA=$(jq -r '.salvage.sha // empty' <<<"$LAST")
+  if [ -n "$SHA" ]; then
+    DONE="sein grüner Stand ist als ${SHA:0:7} auf $BRANCH committet und gepusht. Ticket #$TICKET gilt damit als umgesetzt, setze es nicht erneut um."
+  else
+    DONE="es gab keine uncommitteten Änderungen. Prüfe kurz, ob Ticket #$TICKET auf $BRANCH vollständig ist, und ergänze es nur, wenn etwas fehlt."
+  fi
+  echo "[factory] Frischer /implement-spec-Aufruf nach Stopp des Sub-Agents für Ticket #$TICKET" >&2
+  call_with_hint "Der Sub-Agent für Ticket #$TICKET wurde nach seinem letzten Turn gestoppt; $DONE
+Mach mit den übrigen offenen Tickets weiter (Entwurfs-PR wie gewohnt anlegen bzw. weiter nutzen)."
+done
+[ $CODE -eq 0 ] || fail
+exit 0

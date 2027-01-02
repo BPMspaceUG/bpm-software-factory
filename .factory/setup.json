@@ -1,7 +1,7 @@
 {
   "install": "true",
   "checks": {
-    "test": "node --test runner/main.test.ts runner/status.test.ts runner/sidecar.test.ts scripts/add-repo.test.ts scripts/fill-tailnet-host.test.ts scripts/check-orphaned-specs.test.ts",
-    "bash-syntax": "for f in setup.sh scripts/*.sh image/*.sh image/bin/factory-report image/bin/factory-screenshot image/bin/factory-verify; do bash -n \"$f\" || exit 1; done"
+    "test": "node --test runner/main.test.ts runner/status.test.ts runner/sidecar.test.ts scripts/add-repo.test.ts scripts/fill-tailnet-host.test.ts scripts/check-orphaned-specs.test.ts image/factory-claude.test.ts image/factory-stuck-call.test.ts image/factory-implement-spec.test.ts",
+    "bash-syntax": "for f in setup.sh scripts/*.sh image/*.sh image/bin/factory-claude image/bin/factory-implement-spec image/bin/factory-subagent-stop image/bin/factory-report image/bin/factory-screenshot image/bin/factory-verify; do bash -n \"$f\" || exit 1; done"
   }
 }

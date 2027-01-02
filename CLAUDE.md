@@ -10,7 +10,7 @@ The **Software Factory**: a service on a Linux server that turns GitHub issues l
 
 - **Runner** (`runner/main.ts`): polls issues, starts one job container per phase, sets labels and the board column. Writes no code itself. `runner/status.ts` and `runner/sidecar.ts` serve the status page.
 - **Labels / status**: one `factory:<status>` label per issue (`new`, `checking`, `question`, `rejected`, `approved`, `working`, `accepting`, `review`, `done`, `failed`), mirrored on the project board. Defined in `STATUS` in `runner/main.ts`. `factory:review` (board column "Review") is the finish line for agents: the PR is done and waits for Robert to merge it. That wait can last hours or days with no comments; it is normal, not a stuck state, and not something an agent or watchdog should try to resolve.
-- **Job image** (`image/`): `Dockerfile`, `entrypoint.sh` and the in-container tools `image/bin/factory-report`, `factory-verify`, `factory-screenshot`.
+- **Job image** (`image/`): `Dockerfile`, `entrypoint.sh` and the in-container tools `image/bin/factory-report`, `factory-verify`, `factory-screenshot`, plus `factory-claude` (wraps every Claude Code call of a job; ends a call hanging after the background sub-agent stop and records it in `/work/subagent-stop.json`), `factory-implement-spec` (the Pocock implement-spec step) and `factory-subagent-stop` (commits a stopped ticket sub-agent's state if the checks are green, so the step continues with a fresh call) and `factory-stuck-call.mjs` (names the unfinished tool calls of a stopped sub-agent from the stream-json output; also imported by the runner).
 - **PR flow**: the build phase works on branch `factory/<issue>`, runs `factory-verify` and opens a PR with `Closes #<issue>` (the Pocock workflow opens it as a draft and marks it ready after `factory-verify`).
 - **Review stack**: Prüfung (check spec, write hidden test scenarios) → Bau (build) → Abnahme (independent acceptance agent tests the PR) → human review.
 - **Workflows** (`workflows/starter-kit/`, `workflows/pocock/`) define how a job develops; `playbooks/factory.md` holds the fixed rules for every run.
@@ -21,10 +21,10 @@ The checks the Factory runs are defined in `.factory/setup.json` (source of trut
 
 ```bash
 # unit tests (Node's built-in runner, runs .ts directly)
-node --test runner/main.test.ts runner/status.test.ts runner/sidecar.test.ts scripts/add-repo.test.ts scripts/fill-tailnet-host.test.ts scripts/check-orphaned-specs.test.ts
+node --test runner/main.test.ts runner/status.test.ts runner/sidecar.test.ts scripts/add-repo.test.ts scripts/fill-tailnet-host.test.ts scripts/check-orphaned-specs.test.ts image/factory-claude.test.ts image/factory-stuck-call.test.ts image/factory-implement-spec.test.ts
 
 # shell syntax
-for f in setup.sh scripts/*.sh image/*.sh image/bin/factory-report image/bin/factory-screenshot image/bin/factory-verify; do bash -n "$f" || exit 1; done
+for f in setup.sh scripts/*.sh image/*.sh image/bin/factory-claude image/bin/factory-implement-spec image/bin/factory-subagent-stop image/bin/factory-report image/bin/factory-screenshot image/bin/factory-verify; do bash -n "$f" || exit 1; done
 ```
 
 Orphaned-spec check: `node scripts/check-orphaned-specs.ts` (needs live `gh`, so deliberately not in `.factory/setup.json`; its stub tests are). See README "Wartung".

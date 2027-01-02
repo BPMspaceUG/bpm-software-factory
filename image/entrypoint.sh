@@ -56,15 +56,21 @@ MODE="${MODE:-new}"
 PLAYBOOK="/factory/workflows/$WORKFLOW/playbook.md"
 [ -f "$PLAYBOOK" ] || PLAYBOOK=/factory/playbook.md
 
-# Ein Claude-Code-Aufruf. Alle Aufrufe eines Laufs landen hintereinander in /work/claude.jsonl.
+# Ein Claude-Code-Aufruf (factory-claude). Alle Aufrufe eines Laufs landen hintereinander in /work/claude.jsonl.
+# Hängt ein Aufruf nach der Stopp-Meldung für Hintergrund-Sub-Agents, beendet factory-claude ihn nach kurzer Frist,
+# hält den Sub-Agent in /work/subagent-stop.json fest und endet mit STOP_EXIT (ebenso, wenn sich Claude Code nach der
+# Meldung selbst mit einem Fehler beendet). Dann startet kein weiterer Schritt
+# (alle Schritte setzen CODE=0 voraus), der Runner meldet factory:failed und nennt den Sub-Agent.
+# Ausnahme Umsetzungsschritt (STEP_RUNNER=factory-implement-spec): ist der Stand des gestoppten Tickets grün,
+# wird er committet und /implement-spec läuft frisch weiter, auch wenn sich Claude Code nach der Meldung selbst
+# beendet hat; nur sonst endet der Schritt mit STOP_EXIT.
+STOP_EXIT=75
+export FACTORY_PLAYBOOK="$PLAYBOOK" MODEL REPO ISSUE BRANCH
 run_claude() {
-  claude -p "$1" \
-    --append-system-prompt-file "$PLAYBOOK" \
-    --add-dir "/factory/workflows" \
-    --model "$MODEL" \
-    --dangerously-skip-permissions \
-    --output-format stream-json --verbose \
-    >> /work/claude.jsonl 2>> /work/claude.err < /dev/null
+  FACTORY_STEP="${STEP_NAME:-}" "${STEP_RUNNER:-factory-claude}" "$1"
+  local code=$?
+  [ $code -eq $STOP_EXIT ] && log "Claude-Aufruf endete nach Sub-Agent-Stopp ohne Erfolg: $(jq -r '.subagent // "?"' /work/subagent-stop.json 2>/dev/null)"
+  return $code
 }
 
 # Hat der Agent schon einen Endstand gemeldet (Rückfrage, Fehlschlag …)? Dann keinen weiteren Schritt starten.
@@ -86,7 +92,7 @@ if [ "$WORKFLOW" = "pocock" ] && [ "$PHASE" = "build" ]; then
   if [ "$MODE" = "new" ] || [ "$MODE" = "retry" ]; then
     SUBS=$(gh issue view "$ISSUE" -R "$REPO" --json subIssues --jq '.subIssues.totalCount' 2>/dev/null || echo 0)
     if [ "${SUBS:-0}" = "0" ]; then
-      log "Schritt 1: /to-tickets"
+      log "Schritt 1: /to-tickets"; STEP_NAME=to-tickets
       factory-report architecture "Spec wird in Tickets zerlegt (/to-tickets)" >/dev/null
       run_claude "/to-tickets $ISSUE_URL
 
@@ -95,16 +101,17 @@ $(step_text to-tickets)
 $(cat /work/prompt.md)"; CODE=$?
     fi
     if [ $CODE -eq 0 ] && ! reported_end; then
-      log "Schritt 2: /implement-spec"
+      log "Schritt 2: /implement-spec"; STEP_NAME=implement-spec
       factory-report implementing "Tickets werden umgesetzt (/implement-spec)" >/dev/null
-      run_claude "/implement-spec $ISSUE_URL
+      # factory-implement-spec: übernimmt den grünen Stand eines gestoppten Ticket-Sub-Agents und ruft /implement-spec frisch auf (#84)
+      STEP_RUNNER=factory-implement-spec run_claude "/implement-spec $ISSUE_URL
 
 $(step_text implement-spec)
 
 $(cat /work/prompt.md)"; CODE=$?
     fi
   else
-    log "Schritt 2: /implement ($MODE)"
+    log "Schritt 2: /implement ($MODE)"; STEP_NAME=implement
     factory-report implementing "Befunde bzw. Änderungswunsch werden umgesetzt (/implement)" >/dev/null
     run_claude "/implement $ISSUE_URL
 
@@ -113,7 +120,7 @@ $(step_text implement)
 $(cat /work/prompt.md)"; CODE=$?
   fi
   if [ $CODE -eq 0 ] && ! reported_end; then
-    log "Schritt 3: Abschluss"
+    log "Schritt 3: Abschluss"; STEP_NAME=finish
     run_claude "$(cat /work/prompt.md)
 
 $(step_text finish)"; CODE=$?

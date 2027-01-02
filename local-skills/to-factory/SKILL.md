@@ -21,7 +21,9 @@ disable-model-invocation: true
 
 3. **Doppelte Übergabe vermeiden:** `gh issue list --label factory --state open --search "<PROJ-X> in:title" --json number,title`. Gibt es schon ein offenes Issue, dessen Link zeigen und abbrechen.
 
-4. **Issue anlegen:**
+4. **`Robert sees:`-Zeile(n) aus der Spec holen:** `grep '^Robert sees: ' features/<ordner>/spec.md`. Fehlen sie (ältere Specs), den Nutzer fragen, was Robert sehen wird, und erst mit seiner Antwort weitermachen; sie kommt in den Issue-Text, die Spec bleibt unverändert. Form: `SEE-CHECK.md` im Skill `c-bpm-sk-next-step`.
+
+5. **Issue anlegen:**
    - Titel: `<PROJ-X>: <Feature-Name aus der Spec>`
    - Label: `factory`
    - Text:
@@ -34,9 +36,12 @@ disable-model-invocation: true
      - AK-1: …
      - AK-2: …
 
+     Robert sees: …
+
      _Die Spec ist der Vertrag. Die Factory baut danach und meldet sich hier bei Fragen._
      ```
+   - Die Zeile `Robert sees: …` durch alle Zeilen aus Schritt 4 ersetzen: wörtlich, jede am Zeilenanfang, ohne Aufzählungszeichen oder Formatierung. Der Seiten-Check liest sie dort.
    - Befehl: `gh issue create --label factory --title "…" --body-file <datei>`
    - `features/INDEX.md` hier **nicht** ändern. Den Status pflegt ab jetzt die Factory in ihrem Branch.
 
-5. **Rückmeldung an den Nutzer:** Issue-Link und der Hinweis, dass die Factory es innerhalb einer Minute übernimmt. Fortschritt über die Labels am Issue bzw. das Board.
+6. **Rückmeldung an den Nutzer:** Issue-Link und der Hinweis, dass die Factory es innerhalb einer Minute übernimmt. Fortschritt über die Labels am Issue bzw. das Board.
